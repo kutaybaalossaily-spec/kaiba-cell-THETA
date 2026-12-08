@@ -1,0 +1,41 @@
+package com.example.data.local
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+
+class PendingMessageRepository(
+  private val dao: PendingMessageDao,
+) {
+  val pendingMessagesFlow: Flow<List<PendingMessageEntity>> = dao.observePendingMessages()
+
+  suspend fun enqueuePending(entity: PendingMessageEntity) = withContext(Dispatchers.IO) {
+    dao.upsertPendingMessage(entity)
+  }
+
+  suspend fun enqueuePendingBatch(entities: List<PendingMessageEntity>) = withContext(Dispatchers.IO) {
+    if (entities.isEmpty()) return@withContext
+    dao.upsertPendingMessages(entities)
+  }
+
+  suspend fun getPendingMessages(): List<PendingMessageEntity> = withContext(Dispatchers.IO) {
+    dao.getPendingMessages()
+  }
+
+  suspend fun getAllRecords(): List<PendingMessageEntity> = withContext(Dispatchers.IO) {
+    dao.getAllMessages()
+  }
+
+  suspend fun updateStatus(messageId: String, status: String) = withContext(Dispatchers.IO) {
+    dao.updateStatus(messageId, status)
+  }
+
+  suspend fun markMessagesSent(messageIds: List<String>) = withContext(Dispatchers.IO) {
+    if (messageIds.isEmpty()) return@withContext
+    dao.markSentBatch(messageIds)
+  }
+
+  suspend fun deleteByConversation(conversationId: String) = withContext(Dispatchers.IO) {
+    dao.deleteByConversation(conversationId)
+  }
+}

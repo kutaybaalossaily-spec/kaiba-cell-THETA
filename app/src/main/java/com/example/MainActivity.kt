@@ -897,6 +897,9 @@ fun MirsalAppRoot(
           onOpenFullScreenIntentSettings = viewModel::openFullScreenIntentSettings,
           onTestNotification = viewModel::sendTestNotification,
           onReconnectSignaling = viewModel::reconnectSignalingNow,
+          onSaveCustomBootstrapUrl = viewModel::saveCustomBootstrapUrl,
+          onSaveTurnSettings = viewModel::saveTurnSettings,
+          onConnectWebSocket = viewModel::connectWebSocket,
           onSimulatePendingRequest = viewModel::addSamplePendingRequestForTesting,
           onDismiss = { viewModel.setShowSettingsModal(false) },
         )

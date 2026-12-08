@@ -3,6 +3,8 @@ package com.example.media
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
@@ -16,12 +18,19 @@ import androidx.core.content.ContextCompat
 import com.example.model.MediaDeviceItem
 import com.example.model.MediaDevicesState
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.EncodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
+import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import org.webrtc.Camera2Enumerator
 import java.io.File
 import java.io.FileInputStream
 import java.util.UUID
+import kotlin.math.max
 
 class VoiceNoteRecorder(private val context: Context) {
   companion object {
@@ -405,6 +414,8 @@ object MediaDeviceEnumerator {
 }
 
 object QrMatrixHelper {
+  private const val MAX_DECODE_DIMENSION_PX = 1600
+
   fun encodeMatrix(content: String, size: Int = 48): Array<BooleanArray>? {
     return runCatching {
       val hints = mapOf(EncodeHintType.MARGIN to 1)
@@ -413,5 +424,81 @@ object QrMatrixHelper {
         BooleanArray(bitMatrix.width) { x -> bitMatrix.get(x, y) }
       }
     }.getOrNull()
+  }
+
+  fun decodeFromUri(context: Context, uri: Uri): String? {
+    var decodedBitmap: Bitmap? = null
+    return try {
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, bounds)
+      } ?: return null
+
+      if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+      var sampleSize = 1
+      var maxDim = max(bounds.outWidth, bounds.outHeight)
+      while (maxDim / sampleSize > MAX_DECODE_DIMENSION_PX) {
+        sampleSize *= 2
+      }
+
+      val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
+      decodedBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, decodeOpts)
+      } ?: return null
+
+      decodeFromBitmap(decodedBitmap)
+    } catch (_: OutOfMemoryError) {
+      null
+    } catch (_: Throwable) {
+      null
+    } finally {
+      decodedBitmap?.recycle()
+    }
+  }
+
+  fun decodeFromBitmap(bitmap: Bitmap): String? {
+    var copiedBitmap: Bitmap? = null
+    return try {
+      val readable = if (bitmap.config == Bitmap.Config.ARGB_8888) {
+        bitmap
+      } else {
+        bitmap.copy(Bitmap.Config.ARGB_8888, false).also { copiedBitmap = it }
+      } ?: return null
+
+      val width = readable.width
+      val height = readable.height
+      if (width <= 0 || height <= 0) return null
+
+      val pixels = IntArray(width * height)
+      readable.getPixels(pixels, 0, width, 0, 0, width, height)
+
+      val source = RGBLuminanceSource(width, height, pixels)
+      val hints = mapOf(
+        DecodeHintType.TRY_HARDER to true,
+        DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+      )
+      val reader = MultiFormatReader().apply { setHints(hints) }
+      try {
+        runCatching {
+          reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
+        }.getOrNull()
+          ?: runCatching {
+            reader.reset()
+            reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source))).text
+          }.getOrNull()
+      } finally {
+        reader.reset()
+      }
+    } catch (_: OutOfMemoryError) {
+      null
+    } catch (_: Throwable) {
+      null
+    } finally {
+      copiedBitmap?.recycle()
+    }
   }
 }

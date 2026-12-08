@@ -35,10 +35,11 @@ class DeviceNotificationAdapter(private val context: Context) {
   companion object {
     const val CHANNEL_MESSAGES = "kaiba_messages_v2"
     const val CHANNEL_INCOMING_CALLS = "kaiba_calls_v3"
-    const val CHANNEL_BACKGROUND_SYNC = "background_service_v2"
+    const val CHANNEL_BACKGROUND_SYNC = "kaiba_bg_service_ghost_v1"
     private const val LEGACY_CHANNEL_INCOMING_CALLS = "kaiba_calls_v2"
     private const val LEGACY_CHANNEL_BACKGROUND_SYNC = "kaiba_background_sync"
     private const val LEGACY_CHANNEL_BACKGROUND_SYNC_MIN = "kaiba_background_sync_min_v2"
+    private const val LEGACY_CHANNEL_BACKGROUND_SYNC_V2 = "background_service_v2"
     const val FOREGROUND_SERVICE_NOTIFICATION_ID = 3999
     const val EXTRA_CONVERSATION_ID = "extra_conversation_id"
     const val EXTRA_INCOMING_CALL_WAKE = "extra_incoming_call_wake"
@@ -148,6 +149,7 @@ class DeviceNotificationAdapter(private val context: Context) {
       setShowBadge(false)
       enableVibration(false)
       enableLights(false)
+      setBypassDnd(false)
       setSound(null, null)
       lockscreenVisibility = android.app.Notification.VISIBILITY_SECRET
     }
@@ -156,6 +158,7 @@ class DeviceNotificationAdapter(private val context: Context) {
       mgr.deleteNotificationChannel(LEGACY_CHANNEL_INCOMING_CALLS)
       mgr.deleteNotificationChannel(LEGACY_CHANNEL_BACKGROUND_SYNC)
       mgr.deleteNotificationChannel(LEGACY_CHANNEL_BACKGROUND_SYNC_MIN)
+      mgr.deleteNotificationChannel(LEGACY_CHANNEL_BACKGROUND_SYNC_V2)
       mgr.createNotificationChannel(msgChannel)
       mgr.createNotificationChannel(callChannel)
       mgr.createNotificationChannel(syncChannel)
@@ -234,29 +237,15 @@ class DeviceNotificationAdapter(private val context: Context) {
   }
 
   fun buildBackgroundServiceNotification(
-    displayName: String,
+    @Suppress("UNUSED_PARAMETER") displayName: String = "",
     language: AppLanguage = AppLanguage.ARABIC,
   ): android.app.Notification {
     ensureChannelsCreated(language)
     val isEn = language == AppLanguage.ENGLISH
-    val subtitle = if (displayName.isNotBlank()) {
-      if (isEn) {
-        "Ready in background for messages & calls ($displayName)"
-      } else {
-        "جاهز في الخلفية لاستقبال الرسائل والمكالمات ($displayName)"
-      }
-    } else {
-      if (isEn) {
-        "Ready in background for incoming messages & calls"
-      } else {
-        "جاهز في الخلفية لاستقبال الرسائل والمكالمات الواردة"
-      }
-    }
-    val title = if (isEn) "Kaiba Cell Connected" else "Kaiba Cell متصل بالشبكة"
+    val neutralTitle = if (isEn) "Service running" else "الخدمة قيد التشغيل"
     return NotificationCompat.Builder(context, CHANNEL_BACKGROUND_SYNC)
-      .setSmallIcon(R.drawable.kaiba_cell_icon)
-      .setContentTitle(title)
-      .setContentText(subtitle)
+      .setSmallIcon(R.drawable.ic_transparent_ghost)
+      .setContentTitle(neutralTitle)
       .setPriority(NotificationCompat.PRIORITY_MIN)
       .setSilent(true)
       .setOngoing(true)
@@ -264,7 +253,8 @@ class DeviceNotificationAdapter(private val context: Context) {
       .setOnlyAlertOnce(true)
       .setLocalOnly(true)
       .setGroup("kaiba_silent_service")
-      .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+      .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
       .setVisibility(NotificationCompat.VISIBILITY_SECRET)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
       .setContentIntent(createLaunchPendingIntent())

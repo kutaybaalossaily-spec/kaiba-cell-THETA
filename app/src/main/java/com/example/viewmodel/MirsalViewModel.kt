@@ -207,6 +207,8 @@ class MirsalViewModel(application: Application) : AndroidViewModel(application) 
 
   fun updateWsUrlInput(url: String) = engine.updateWsUrlInput(url)
 
+  fun saveCustomBootstrapUrl(url: String) = engine.saveCustomBootstrapUrl(url)
+
   fun toggleLocalLanServer() = engine.toggleLocalLanServer()
 
   fun connectWebSocket() = engine.connectWebSocket()
@@ -225,6 +227,9 @@ class MirsalViewModel(application: Application) : AndroidViewModel(application) 
   fun removeRelayNode(url: String) = engine.removeRelayNode(url)
 
   fun saveIceSettings(settings: IceServerSettings) = engine.saveIceSettings(settings)
+
+  fun saveTurnSettings(url: String, username: String, password: String) =
+    engine.saveTurnSettings(url, username, password)
 
   fun addSubscriberCode(code: String, label: String, isVip: Boolean, onResult: (Boolean) -> Unit) =
     engine.addSubscriberCode(code, label, isVip, onResult)

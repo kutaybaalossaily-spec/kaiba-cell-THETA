@@ -166,10 +166,15 @@ fun LocalConnectionPanel(
       }
     }
 
-    val (listenerFg, listenerBg) = when (signaling.listenerStatus) {
-      SignalingListenerStatus.CONNECTED -> colors.statusConnected to colors.statusConnectedBg
-      SignalingListenerStatus.RECONNECTING -> colors.statusWarning to colors.statusWarningBg
-      SignalingListenerStatus.DISCONNECTED -> colors.statusError to colors.statusErrorBg
+    val isCustomBootstrapConnected =
+      signaling.customBootstrapUrl.isNotBlank() && signaling.isWsConnected
+    val (listenerFg, listenerBg) = when {
+      isCustomBootstrapConnected -> colors.accentLavender to colors.accentLavenderSurface
+      signaling.listenerStatus == SignalingListenerStatus.CONNECTED ->
+        colors.statusConnected to colors.statusConnectedBg
+      signaling.listenerStatus == SignalingListenerStatus.RECONNECTING ->
+        colors.statusWarning to colors.statusWarningBg
+      else -> colors.statusError to colors.statusErrorBg
     }
     Surface(
       shape = MaterialTheme.shapes.medium,
@@ -198,7 +203,11 @@ fun LocalConnectionPanel(
               color = listenerBg,
             ) {
               Text(
-                text = listenerStatusLabel(signaling.listenerStatus, appLanguage),
+                text = if (isCustomBootstrapConnected) {
+                  strings.extra.customBootstrapConnectedLabel
+                } else {
+                  listenerStatusLabel(signaling.listenerStatus, appLanguage)
+                },
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 color = listenerFg,

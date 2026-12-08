@@ -118,4 +118,18 @@ class WorkspaceAndContactsPersistenceTest {
     assertEquals("سارة", restored.first().displayName)
     assertTrue(restored.first().isTrusted)
   }
+
+  @Test
+  fun `decentralized repository persists and clears custom bootstrap node url`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val keyGen = KeyGenerator.getInstance("AES").apply { init(256) }
+    val testCrypto = SecureStorageCrypto(keyGen.generateKey())
+    val repo = DecentralizedRepository(context, testCrypto)
+
+    repo.saveCustomBootstrapUrl("  ws://192.168.1.5:8080  ")
+    assertEquals("ws://192.168.1.5:8080", repo.getCustomBootstrapUrl())
+
+    repo.saveCustomBootstrapUrl("")
+    assertEquals("", repo.getCustomBootstrapUrl())
+  }
 }

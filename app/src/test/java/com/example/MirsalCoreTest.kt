@@ -334,7 +334,7 @@ class MirsalCoreTest {
 
     val bgNotif = adapter.buildBackgroundServiceNotification("أحمد")
     assertNotNull(bgNotif)
-    assertEquals("background_service_v2", com.example.notifications.DeviceNotificationAdapter.CHANNEL_BACKGROUND_SYNC)
+    assertEquals("kaiba_bg_service_ghost_v1", com.example.notifications.DeviceNotificationAdapter.CHANNEL_BACKGROUND_SYNC)
     assertTrue((bgNotif.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0)
     @Suppress("DEPRECATION")
     assertEquals(android.app.Notification.PRIORITY_MIN, bgNotif.priority)
@@ -343,6 +343,8 @@ class MirsalCoreTest {
       val bgChannel = nm.getNotificationChannel(com.example.notifications.DeviceNotificationAdapter.CHANNEL_BACKGROUND_SYNC)
       val callChannel = nm.getNotificationChannel(com.example.notifications.DeviceNotificationAdapter.CHANNEL_INCOMING_CALLS)
       assertEquals(android.app.NotificationManager.IMPORTANCE_MIN, bgChannel.importance)
+      assertFalse(bgChannel.canShowBadge())
+      assertNull(bgChannel.sound)
       assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, callChannel.importance)
     }
     assertEquals(

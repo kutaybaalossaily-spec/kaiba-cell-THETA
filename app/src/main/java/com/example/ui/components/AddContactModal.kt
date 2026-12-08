@@ -61,7 +61,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -260,6 +262,80 @@ private fun AddContactTabPill(
 private fun ScanQrTabContent(
   onQrDecoded: (String) -> Unit,
 ) {
+  val strings = LocalStrings.current
+  CameraQrScannerBox(
+    hintText = strings.extra.scanQrHint,
+    validateAndNormalize = { decoded ->
+      DecentralizedIdentityCrypto.decodePeerCard(decoded).map { decoded }
+    },
+    onQrDecoded = onQrDecoded,
+  )
+}
+
+@Composable
+fun BootstrapQrScannerDialog(
+  onQrScanned: (String) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val colors = MirsalTheme.colors
+  val strings = LocalStrings.current
+  Dialog(onDismissRequest = onDismiss) {
+    Surface(
+      shape = RoundedCornerShape(24.dp),
+      color = colors.surface,
+      contentColor = colors.textPrimary,
+      border = BorderStroke(1.dp, colors.accentLavender.copy(alpha = 0.5f)),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Text(
+          text = strings.extra.scanBootstrapQrTitle,
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+          color = colors.textPrimary,
+        )
+        CameraQrScannerBox(
+          hintText = strings.extra.scanBootstrapQrHint,
+          validateAndNormalize = { decoded ->
+            val clean = decoded.trim()
+            if (clean.startsWith("ws://", ignoreCase = true) ||
+              clean.startsWith("wss://", ignoreCase = true)
+            ) {
+              Result.success(clean)
+            } else {
+              Result.failure(IllegalArgumentException(strings.extra.invalidBootstrapQrError))
+            }
+          },
+          onQrDecoded = onQrScanned,
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.End,
+        ) {
+          TextButton(
+            onClick = onDismiss,
+            modifier = Modifier.testTag("close_bootstrap_qr_scanner_button"),
+          ) {
+            Text(strings.closeBtn, color = colors.textSecondary)
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+fun CameraQrScannerBox(
+  hintText: String,
+  validateAndNormalize: (String) -> Result<String>,
+  onQrDecoded: (String) -> Unit,
+  modifier: Modifier = Modifier,
+) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val colors = MirsalTheme.colors
@@ -280,7 +356,7 @@ private fun ScanQrTabContent(
   }
 
   Column(
-    modifier = Modifier.fillMaxWidth(),
+    modifier = modifier.fillMaxWidth(),
     horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
@@ -378,15 +454,16 @@ private fun ScanQrTabContent(
                 val bitmap = BinaryBitmap(HybridBinarizer(source))
                 val decoded = runCatching { reader.decodeWithState(bitmap).text }.getOrNull()
                 if (!decoded.isNullOrBlank()) {
-                  val cardCheck = DecentralizedIdentityCrypto.decodePeerCard(decoded)
-                  if (cardCheck.isSuccess) {
+                  val validation = validateAndNormalize(decoded)
+                  val normalized = validation.getOrNull()
+                  if (normalized != null) {
                     handledScan = true
                     ContextCompat.getMainExecutor(context).execute {
-                      onQrDecoded(decoded)
+                      onQrDecoded(normalized)
                     }
                   } else {
                     ContextCompat.getMainExecutor(context).execute {
-                      scanError = cardCheck.exceptionOrNull()?.message
+                      scanError = validation.exceptionOrNull()?.message
                     }
                   }
                 }
@@ -451,7 +528,7 @@ private fun ScanQrTabContent(
       }
 
       Text(
-        text = strings.extra.scanQrHint,
+        text = hintText,
         style = MaterialTheme.typography.bodySmall,
         color = colors.textSecondary,
         textAlign = TextAlign.Center,

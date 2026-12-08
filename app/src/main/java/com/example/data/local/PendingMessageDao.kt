@@ -1,0 +1,42 @@
+package com.example.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface PendingMessageDao {
+  @Query(
+    "SELECT * FROM pending_outgoing_messages " +
+      "WHERE status IN ('PENDING', 'SENDING') " +
+      "ORDER BY timestampMillis ASC"
+  )
+  fun observePendingMessages(): Flow<List<PendingMessageEntity>>
+
+  @Query(
+    "SELECT * FROM pending_outgoing_messages " +
+      "WHERE status IN ('PENDING', 'SENDING') " +
+      "ORDER BY timestampMillis ASC"
+  )
+  suspend fun getPendingMessages(): List<PendingMessageEntity>
+
+  @Query("SELECT * FROM pending_outgoing_messages ORDER BY timestampMillis ASC")
+  suspend fun getAllMessages(): List<PendingMessageEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertPendingMessage(entity: PendingMessageEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertPendingMessages(entities: List<PendingMessageEntity>)
+
+  @Query("UPDATE pending_outgoing_messages SET status = :status WHERE messageId = :messageId")
+  suspend fun updateStatus(messageId: String, status: String)
+
+  @Query("UPDATE pending_outgoing_messages SET status = 'SENT' WHERE messageId IN (:messageIds)")
+  suspend fun markSentBatch(messageIds: List<String>)
+
+  @Query("DELETE FROM pending_outgoing_messages WHERE conversationId = :conversationId")
+  suspend fun deleteByConversation(conversationId: String)
+}

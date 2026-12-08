@@ -73,11 +73,11 @@ private val MirsalLightColorScheme = lightColorScheme(
 )
 
 private val MirsalShapes = Shapes(
-  extraSmall = RoundedCornerShape(16.dp),
-  small = RoundedCornerShape(16.dp),
-  medium = RoundedCornerShape(20.dp),
-  large = RoundedCornerShape(24.dp),
-  extraLarge = RoundedCornerShape(24.dp),
+  extraSmall = RoundedCornerShape(12.dp),
+  small = RoundedCornerShape(12.dp),
+  medium = RoundedCornerShape(14.dp),
+  large = RoundedCornerShape(18.dp),
+  extraLarge = RoundedCornerShape(18.dp),
 )
 
 val LocalMirsalColors = staticCompositionLocalOf { DarkMirsalColors }

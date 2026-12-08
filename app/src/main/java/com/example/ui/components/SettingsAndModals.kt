@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,7 +32,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
@@ -60,11 +64,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -77,12 +84,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -93,6 +102,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.crypto.AppLockPinHasher
+import com.example.media.QrMatrixHelper
 import com.example.model.AppLanguage
 import com.example.model.AppThemeMode
 import com.example.model.MediaDeviceItem
@@ -104,6 +114,9 @@ import com.example.ui.theme.LocalStrings
 import com.example.ui.theme.MirsalTheme
 import com.example.ui.theme.listenerStatusLabel
 import com.example.ui.theme.settingsTabLabel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -137,6 +150,9 @@ fun SettingsModal(
   onOpenFullScreenIntentSettings: () -> Unit = {},
   onTestNotification: () -> Unit,
   onReconnectSignaling: () -> Unit,
+  onSaveCustomBootstrapUrl: (String) -> Unit = {},
+  onSaveTurnSettings: (String, String, String) -> Unit = { _, _, _ -> },
+  onConnectWebSocket: () -> Unit = {},
   onSimulatePendingRequest: () -> Unit = {},
   onDismiss: () -> Unit,
 ) {
@@ -144,6 +160,17 @@ fun SettingsModal(
   val clipboard = LocalClipboardManager.current
   var editName by remember(uiState.displayName) { mutableStateOf(uiState.displayName) }
   var editAlias by remember(uiState.alias) { mutableStateOf(uiState.alias) }
+  var bootstrapDraft by remember(uiState.signaling.customBootstrapUrl) {
+    mutableStateOf(uiState.signaling.customBootstrapUrl)
+  }
+  var bootstrapSavedNotice by remember(uiState.signaling.customBootstrapUrl) { mutableStateOf(false) }
+  var turnUrlDraft by remember(uiState.customTurnUrl) { mutableStateOf(uiState.customTurnUrl) }
+  var turnUsernameDraft by remember(uiState.customTurnUsername) { mutableStateOf(uiState.customTurnUsername) }
+  var turnPasswordDraft by remember(uiState.customTurnPassword) { mutableStateOf(uiState.customTurnPassword) }
+  var turnSavedNotice by remember(uiState.customTurnUrl, uiState.customTurnUsername, uiState.customTurnPassword) {
+    mutableStateOf(false)
+  }
+  var showBootstrapQrScanner by rememberSaveable { mutableStateOf(false) }
   var savedToast by remember { mutableStateOf(false) }
   var showAdvancedIdentity by rememberSaveable { mutableStateOf(false) }
   var showAdvancedNetwork by rememberSaveable { mutableStateOf(false) }
@@ -151,6 +178,10 @@ fun SettingsModal(
   var pinDraft by rememberSaveable { mutableStateOf("") }
   var pinConfirmDraft by rememberSaveable { mutableStateOf("") }
   var pinSetupError by rememberSaveable { mutableStateOf<String?>(null) }
+  val context = LocalContext.current
+  val coroutineScope = rememberCoroutineScope()
+  val strings = LocalStrings.current
+  val colors = MirsalTheme.colors
   val photoPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
   ) { uri ->
@@ -158,9 +189,28 @@ fun SettingsModal(
       onUpdateProfilePicture(uri)
     }
   }
-
-  val colors = MirsalTheme.colors
-  val strings = LocalStrings.current
+  val bootstrapQrGalleryLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) {
+      coroutineScope.launch {
+        val decoded = withContext(Dispatchers.IO) {
+          QrMatrixHelper.decodeFromUri(context, uri)
+        }
+        val clean = decoded?.trim().orEmpty()
+        if (clean.startsWith("ws://", ignoreCase = true) ||
+          clean.startsWith("wss://", ignoreCase = true)
+        ) {
+          bootstrapDraft = clean
+          bootstrapSavedNotice = true
+          onSaveCustomBootstrapUrl(clean)
+          Toast.makeText(context, strings.extra.bootstrapQrSuccessToast, Toast.LENGTH_SHORT).show()
+        } else {
+          Toast.makeText(context, strings.extra.galleryQrInvalidToast, Toast.LENGTH_SHORT).show()
+        }
+      }
+    }
+  }
 
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -790,6 +840,347 @@ fun SettingsModal(
               }
             }
 
+            // Dedicated "Advanced Network Settings" card with Custom Bootstrap Node input
+            Surface(
+              shape = MaterialTheme.shapes.medium,
+              color = colors.card,
+              border = BorderStroke(1.dp, colors.accentSky.copy(alpha = 0.45f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("advanced_network_settings_card"),
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Hub,
+                    contentDescription = null,
+                    tint = colors.accentSky,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = strings.extra.advancedNetworkSectionTitle,
+                      style = MaterialTheme.typography.titleSmall,
+                      fontWeight = FontWeight.Bold,
+                      color = colors.textPrimary,
+                    )
+                    Text(
+                      text = strings.extra.advancedNetworkSectionSubtitle,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = colors.textSecondary,
+                    )
+                  }
+                }
+
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  OutlinedTextField(
+                    value = bootstrapDraft,
+                    onValueChange = {
+                      bootstrapDraft = it
+                      bootstrapSavedNotice = false
+                    },
+                    label = { Text(strings.extra.bootstrapNodeLabel) },
+                    placeholder = {
+                      Text(
+                        text = strings.extra.bootstrapNodePlaceholder,
+                        fontFamily = JetBrainsMonoFamily,
+                      )
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
+                    trailingIcon = {
+                      if (bootstrapDraft.isNotBlank()) {
+                        IconButton(
+                          onClick = {
+                            bootstrapDraft = ""
+                            bootstrapSavedNotice = false
+                            onSaveCustomBootstrapUrl("")
+                          },
+                          modifier = Modifier
+                            .size(48.dp)
+                            .testTag("clear_bootstrap_node_button"),
+                        ) {
+                          Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = strings.extra.clearBootstrapDesc,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp),
+                          )
+                        }
+                      }
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                      focusedBorderColor = colors.accentSky,
+                      unfocusedBorderColor = colors.border,
+                      focusedContainerColor = colors.cardElevated,
+                      unfocusedContainerColor = colors.cardElevated,
+                    ),
+                    modifier = Modifier
+                      .weight(1f)
+                      .testTag("custom_bootstrap_node_input"),
+                  )
+
+                  Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.accentLavenderSurface,
+                    border = BorderStroke(1.dp, colors.accentLavender.copy(alpha = 0.55f)),
+                    modifier = Modifier.size(50.dp),
+                  ) {
+                    IconButton(
+                      onClick = { showBootstrapQrScanner = true },
+                      modifier = Modifier
+                        .size(50.dp)
+                        .testTag("scan_bootstrap_qr_button"),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Outlined.QrCodeScanner,
+                        contentDescription = strings.extra.scanBootstrapQrDesc,
+                        tint = colors.accentLavender,
+                        modifier = Modifier.size(22.dp),
+                      )
+                    }
+                  }
+
+                  Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.accentSkySurface,
+                    border = BorderStroke(1.dp, colors.accentSky.copy(alpha = 0.55f)),
+                    modifier = Modifier.size(50.dp),
+                  ) {
+                    IconButton(
+                      onClick = {
+                        bootstrapQrGalleryLauncher.launch(
+                          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                      },
+                      modifier = Modifier
+                        .size(50.dp)
+                        .testTag("pick_bootstrap_qr_gallery_button"),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Outlined.PhotoLibrary,
+                        contentDescription = strings.extra.pickBootstrapQrGalleryDesc,
+                        tint = colors.accentSky,
+                        modifier = Modifier.size(22.dp),
+                      )
+                    }
+                  }
+                }
+
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Button(
+                    onClick = {
+                      onSaveCustomBootstrapUrl(bootstrapDraft)
+                      bootstrapSavedNotice = true
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                      containerColor = colors.accentTeal,
+                      contentColor = colors.onAccent,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                      .weight(1f)
+                      .height(48.dp)
+                      .testTag("save_bootstrap_node_button"),
+                  ) {
+                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                      text = if (bootstrapSavedNotice) strings.saveChangesSaved else strings.extra.saveBootstrapBtn,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+
+                  OutlinedButton(
+                    onClick = {
+                      val clean = bootstrapDraft.trim()
+                      if (clean != uiState.signaling.customBootstrapUrl.trim()) {
+                        onSaveCustomBootstrapUrl(clean)
+                      } else {
+                        onConnectWebSocket()
+                      }
+                    },
+                    enabled = bootstrapDraft.isNotBlank() || uiState.signaling.customBootstrapUrl.isNotBlank(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                      .weight(1f)
+                      .height(48.dp)
+                      .testTag("connect_bootstrap_node_button"),
+                  ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                      text = strings.extra.connectBootstrapBtn,
+                      color = colors.accentSky,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                }
+
+                if (uiState.signaling.customBootstrapUrl.isNotBlank() || !uiState.signaling.signalingFeedback.isNullOrBlank()) {
+                  val customConnected = uiState.signaling.customBootstrapUrl.isNotBlank() && uiState.signaling.isWsConnected
+                  Text(
+                    text = if (customConnected) {
+                      "${strings.extra.customBootstrapConnectedLabel} (${uiState.signaling.customBootstrapUrl})"
+                    } else {
+                      uiState.signaling.signalingFeedback ?: uiState.signaling.wsStatusText
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                      customConnected -> colors.accentLavender
+                      uiState.signaling.isWsConnected -> colors.statusConnected
+                      else -> colors.textSecondary
+                    },
+                  )
+                }
+
+                HorizontalDivider(
+                  color = colors.divider,
+                  modifier = Modifier.padding(vertical = 2.dp),
+                )
+
+                // Subsection: Custom TURN Server Settings (e.g., Metered.ca)
+                Column(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("custom_turn_settings_section"),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Text(
+                    text = strings.extra.customTurnSectionTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary,
+                  )
+
+                  OutlinedTextField(
+                    value = turnUrlDraft,
+                    onValueChange = {
+                      turnUrlDraft = it
+                      turnSavedNotice = false
+                    },
+                    label = { Text(strings.extra.customTurnUrlLabel) },
+                    placeholder = {
+                      Text(
+                        text = strings.extra.customTurnUrlPlaceholder,
+                        fontFamily = JetBrainsMonoFamily,
+                      )
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
+                    colors = OutlinedTextFieldDefaults.colors(
+                      focusedBorderColor = colors.accentTeal,
+                      unfocusedBorderColor = colors.border,
+                      focusedContainerColor = colors.cardElevated,
+                      unfocusedContainerColor = colors.cardElevated,
+                    ),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .testTag("custom_turn_url_input"),
+                  )
+
+                  OutlinedTextField(
+                    value = turnUsernameDraft,
+                    onValueChange = {
+                      turnUsernameDraft = it
+                      turnSavedNotice = false
+                    },
+                    label = { Text(strings.extra.customTurnUsernameLabel) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
+                    colors = OutlinedTextFieldDefaults.colors(
+                      focusedBorderColor = colors.accentTeal,
+                      unfocusedBorderColor = colors.border,
+                      focusedContainerColor = colors.cardElevated,
+                      unfocusedContainerColor = colors.cardElevated,
+                    ),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .testTag("custom_turn_username_input"),
+                  )
+
+                  OutlinedTextField(
+                    value = turnPasswordDraft,
+                    onValueChange = {
+                      turnPasswordDraft = it
+                      turnSavedNotice = false
+                    },
+                    label = { Text(strings.extra.customTurnPasswordLabel) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
+                    colors = OutlinedTextFieldDefaults.colors(
+                      focusedBorderColor = colors.accentTeal,
+                      unfocusedBorderColor = colors.border,
+                      focusedContainerColor = colors.cardElevated,
+                      unfocusedContainerColor = colors.cardElevated,
+                    ),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .testTag("custom_turn_password_input"),
+                  )
+
+                  Text(
+                    text = strings.extra.customTurnHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                  )
+
+                  Button(
+                    onClick = {
+                      onSaveTurnSettings(turnUrlDraft, turnUsernameDraft, turnPasswordDraft)
+                      turnSavedNotice = true
+                      Toast.makeText(
+                        context,
+                        if (strings.isArabic) "تم حفظ إعدادات TURN" else "TURN settings saved",
+                        Toast.LENGTH_SHORT,
+                      ).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                      containerColor = colors.accentTeal,
+                      contentColor = colors.onAccent,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .height(48.dp)
+                      .testTag("save_turn_settings_button"),
+                  ) {
+                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                      text = if (turnSavedNotice) strings.saveChangesSaved else strings.extra.saveTurnSettingsBtn,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                }
+              }
+            }
+
             // Collapsible "Advanced Settings" hiding TURN/STUN, Local LAN IP, WebSocket, and Diagnostics
             Surface(
               shape = MaterialTheme.shapes.medium,
@@ -830,10 +1221,15 @@ fun SettingsModal(
                   enter = expandVertically() + fadeIn(),
                   exit = shrinkVertically() + fadeOut(),
                 ) {
-                  val (listenerFg, listenerBg) = when (uiState.signaling.listenerStatus) {
-                    SignalingListenerStatus.CONNECTED -> colors.statusConnected to colors.statusConnectedBg
-                    SignalingListenerStatus.RECONNECTING -> colors.statusWarning to colors.statusWarningBg
-                    SignalingListenerStatus.DISCONNECTED -> colors.statusError to colors.statusErrorBg
+                  val isCustomBootstrapConnected =
+                    uiState.signaling.customBootstrapUrl.isNotBlank() && uiState.signaling.isWsConnected
+                  val (listenerFg, listenerBg) = when {
+                    isCustomBootstrapConnected -> colors.accentLavender to colors.accentLavenderSurface
+                    uiState.signaling.listenerStatus == SignalingListenerStatus.CONNECTED ->
+                      colors.statusConnected to colors.statusConnectedBg
+                    uiState.signaling.listenerStatus == SignalingListenerStatus.RECONNECTING ->
+                      colors.statusWarning to colors.statusWarningBg
+                    else -> colors.statusError to colors.statusErrorBg
                   }
 
                   Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -855,7 +1251,11 @@ fun SettingsModal(
                             modifier = Modifier.testTag("signaling_listener_status_badge"),
                           ) {
                             Text(
-                              text = listenerStatusLabel(uiState.signaling.listenerStatus, uiState.appLanguage),
+                              text = if (isCustomBootstrapConnected) {
+                                strings.extra.customBootstrapConnectedLabel
+                              } else {
+                                listenerStatusLabel(uiState.signaling.listenerStatus, uiState.appLanguage)
+                              },
                               style = MaterialTheme.typography.labelSmall,
                               fontWeight = FontWeight.Bold,
                               color = listenerFg,
@@ -976,6 +1376,19 @@ fun SettingsModal(
         }
       }
     }
+  }
+
+  if (showBootstrapQrScanner) {
+    BootstrapQrScannerDialog(
+      onQrScanned = { scannedUrl ->
+        showBootstrapQrScanner = false
+        bootstrapDraft = scannedUrl
+        bootstrapSavedNotice = true
+        onSaveCustomBootstrapUrl(scannedUrl)
+        Toast.makeText(context, strings.extra.bootstrapQrSuccessToast, Toast.LENGTH_SHORT).show()
+      },
+      onDismiss = { showBootstrapQrScanner = false },
+    )
   }
 
   if (showPinSetupDialog) {

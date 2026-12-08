@@ -8,6 +8,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.outlined.People
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GroupAdd
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -45,12 +48,12 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -63,8 +66,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,9 +82,11 @@ import com.example.model.DecentralizedPeer
 import com.example.model.MirsalUiState
 import com.example.model.PendingRequest
 import com.example.model.PresenceStatus
+import com.example.model.SignalingListenerStatus
 import com.example.ui.theme.LocalStrings
 import com.example.ui.theme.MirsalTheme
 import com.example.ui.theme.formatLocalizedTime
+import com.example.ui.theme.listenerStatusLabel
 
 @Composable
 fun WorkspaceSidebar(
@@ -132,27 +139,236 @@ fun WorkspaceSidebar(
       q.startsWith("kaibacell://", ignoreCase = true)
   }
 
+  val showLanBanner = (uiState.signaling.isLocalNetworkConnected || uiState.signaling.localLanIp != "127.0.0.1") &&
+    uiState.lanDiscoveredPeers.isNotEmpty()
+
   Column(
     modifier = modifier
       .fillMaxHeight()
       .background(colors.surface),
   ) {
-    // Clean, Spacious Top Profile Header
+    // Top LAN Discovery Banner (visible when on Wi-Fi / Hotspot and nearby Kaiba devices are found)
+    AnimatedVisibility(
+      visible = showLanBanner,
+      enter = expandVertically() + fadeIn(),
+      exit = shrinkVertically() + fadeOut(),
+    ) {
+      Surface(
+        color = colors.statusConnectedBg,
+        border = BorderStroke(1.dp, colors.statusConnected.copy(alpha = 0.55f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 10.dp, vertical = 4.dp),
+      ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(min = 48.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .clickable { lanPeersExpanded = !lanPeersExpanded }
+              .padding(horizontal = 4.dp, vertical = 4.dp)
+              .testTag("lan_peers_dropdown_toggle"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Surface(
+              shape = CircleShape,
+              color = colors.statusConnected.copy(alpha = 0.16f),
+              modifier = Modifier.size(34.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Rounded.Wifi,
+                  contentDescription = null,
+                  tint = colors.statusConnected,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = strings.extra.lanNearbyBannerText,
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.statusConnected,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                text = strings.lanPeersTitle(uiState.lanDiscoveredPeers.size),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Surface(
+              shape = CircleShape,
+              color = colors.statusConnected,
+            ) {
+              Text(
+                text = uiState.lanDiscoveredPeers.size.toString(),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = colors.onAccent,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+              )
+            }
+            Icon(
+              imageVector = if (lanPeersExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+              contentDescription = strings.extra.lanNearbyBannerText,
+              tint = colors.statusConnected,
+            )
+          }
+
+          AnimatedVisibility(
+            visible = lanPeersExpanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+          ) {
+            Column(
+              modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              uiState.lanDiscoveredPeers.forEach { peer ->
+                key(peer.peerId) {
+                  Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.card.copy(alpha = 0.95f),
+                    border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(min = 48.dp)
+                      .clip(RoundedCornerShape(12.dp))
+                      .clickable {
+                        lanPeersExpanded = false
+                        onCallLanPeer(peer)
+                      }
+                      .testTag("lan_peer_item_${peer.peerId}"),
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                      PeerAvatar(
+                        title = peer.displayName,
+                        seed = peer.peerId,
+                        avatarBase64 = avatarByPeerId[peer.peerId.lowercase()],
+                        presence = PresenceStatus.ONLINE,
+                        size = 38.dp,
+                        borderColor = colors.card,
+                      )
+                      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                          text = peer.displayName,
+                          style = MaterialTheme.typography.titleSmall,
+                          color = colors.textPrimary,
+                          fontWeight = FontWeight.SemiBold,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                          text = "${peer.lastKnownLanIp.orEmpty()}:${peer.lanWsPort}",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = colors.textSecondary,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                      Text(
+                        text = strings.extra.lanNearbyTapHint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.statusConnected,
+                        fontWeight = FontWeight.Bold,
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Network Status Bar (shows Custom Bootstrap in purple when connected to a custom server)
+    val isCustomBootstrapConnected =
+      uiState.signaling.customBootstrapUrl.isNotBlank() && uiState.signaling.isWsConnected
+    val (netBarFg, netBarBg, netBarText) = when {
+      isCustomBootstrapConnected -> Triple(
+        colors.accentLavender,
+        colors.accentLavenderSurface,
+        "${strings.extra.customBootstrapConnectedLabel} • ${uiState.signaling.customBootstrapUrl}",
+      )
+      uiState.signaling.listenerStatus == SignalingListenerStatus.CONNECTED -> Triple(
+        colors.statusConnected,
+        colors.statusConnectedBg,
+        strings.extra.defaultNetworkConnectedLabel,
+      )
+      uiState.signaling.listenerStatus == SignalingListenerStatus.RECONNECTING -> Triple(
+        colors.statusWarning,
+        colors.statusWarningBg,
+        listenerStatusLabel(uiState.signaling.listenerStatus, uiState.appLanguage),
+      )
+      else -> Triple(
+        colors.textSecondary,
+        colors.cardElevated,
+        listenerStatusLabel(uiState.signaling.listenerStatus, uiState.appLanguage),
+      )
+    }
+    Surface(
+      color = netBarBg,
+      border = BorderStroke(1.dp, netBarFg.copy(alpha = 0.45f)),
+      shape = RoundedCornerShape(10.dp),
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 10.dp, vertical = 3.dp)
+        .testTag("main_network_status_bar"),
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.Hub,
+          contentDescription = null,
+          tint = netBarFg,
+          modifier = Modifier.size(14.dp),
+        )
+        Text(
+          text = netBarText,
+          style = MaterialTheme.typography.labelSmall,
+          fontWeight = FontWeight.Bold,
+          color = netBarFg,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+      }
+    }
+
+    // Compact Top Profile Header
     Surface(
       color = colors.card,
       border = BorderStroke(1.dp, colors.divider),
-      shadowElevation = if (colors.isDark) 0.dp else 2.dp,
+      shadowElevation = if (colors.isDark) 0.dp else 1.dp,
     ) {
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+          .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Row(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           PeerAvatar(
             title = uiState.displayName.ifBlank { strings.defaultUserName },
@@ -160,7 +376,7 @@ fun WorkspaceSidebar(
             imageUri = uiState.profileImageUri,
             presence = uiState.presence,
             isGroup = false,
-            size = 48.dp,
+            size = 40.dp,
             borderColor = colors.card,
             modifier = Modifier
               .clip(CircleShape)
@@ -168,10 +384,10 @@ fun WorkspaceSidebar(
               .testTag("profile_avatar_presence"),
           )
 
-          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
               Text(
                 text = uiState.displayName.ifBlank { strings.defaultUserName },
@@ -180,6 +396,7 @@ fun WorkspaceSidebar(
                 color = colors.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
               )
               if (uiState.alias.isNotBlank()) {
                 Text(
@@ -198,45 +415,47 @@ fun WorkspaceSidebar(
             )
           }
 
-          IconButton(
-            onClick = onToggleThemeMode,
-            modifier = Modifier.size(48.dp).testTag("sidebar_theme_toggle"),
-          ) {
-            Icon(
-              imageVector = if (uiState.themeMode == AppThemeMode.DARK) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-              contentDescription = if (uiState.themeMode == AppThemeMode.DARK) strings.switchToLightDesc else strings.switchToDarkDesc,
-              tint = colors.accentTeal,
-              modifier = Modifier.size(22.dp),
-            )
-          }
-          IconButton(
-            onClick = onToggleLanguage,
-            modifier = Modifier.size(48.dp).testTag("sidebar_language_toggle"),
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.Language,
-              contentDescription = strings.languageSectionTitle,
-              tint = colors.accentSky,
-              modifier = Modifier.size(22.dp),
-            )
-          }
-          IconButton(
-            onClick = onOpenSettings,
-            modifier = Modifier.size(48.dp).testTag("sidebar_settings_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.Settings,
-              contentDescription = strings.settingsDesc,
-              tint = colors.textSecondary,
-              modifier = Modifier.size(22.dp),
-            )
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+              onClick = onToggleThemeMode,
+              modifier = Modifier.size(48.dp).testTag("sidebar_theme_toggle"),
+            ) {
+              Icon(
+                imageVector = if (uiState.themeMode == AppThemeMode.DARK) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                contentDescription = if (uiState.themeMode == AppThemeMode.DARK) strings.switchToLightDesc else strings.switchToDarkDesc,
+                tint = colors.accentTeal,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+            IconButton(
+              onClick = onToggleLanguage,
+              modifier = Modifier.size(48.dp).testTag("sidebar_language_toggle"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Language,
+                contentDescription = strings.languageSectionTitle,
+                tint = colors.accentSky,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+            IconButton(
+              onClick = onOpenSettings,
+              modifier = Modifier.size(48.dp).testTag("sidebar_settings_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Settings,
+                contentDescription = strings.settingsDesc,
+                tint = colors.textSecondary,
+                modifier = Modifier.size(20.dp),
+              )
+            }
           }
         }
 
-        // Primary Friend-Friendly Action Row: Add Contact + New Swarm + My QR
+        // Compact Action Row: Add Contact + New Swarm + My QR
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Button(
@@ -245,15 +464,15 @@ fun WorkspaceSidebar(
               containerColor = colors.accentTeal,
               contentColor = colors.onAccent,
             ),
-            shape = RoundedCornerShape(14.dp),
-            contentPadding = PaddingValues(horizontal = 14.dp),
+            shape = RoundedCornerShape(11.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp),
             modifier = Modifier
               .weight(1f)
               .height(48.dp)
               .testTag("open_add_contact_button"),
           ) {
-            Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
+            Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(5.dp))
             Text(
               text = strings.extra.addContactBtn,
               style = MaterialTheme.typography.labelLarge,
@@ -265,89 +484,119 @@ fun WorkspaceSidebar(
 
           OutlinedButton(
             onClick = onOpenCreateSwarm,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(11.dp),
             border = BorderStroke(1.dp, colors.accentLavender.copy(alpha = 0.55f)),
-            contentPadding = PaddingValues(horizontal = 12.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp),
             modifier = Modifier
               .height(48.dp)
               .testTag("sidebar_new_swarm_button"),
           ) {
-            Icon(Icons.Rounded.GroupAdd, contentDescription = strings.swarmShort, tint = colors.accentLavender, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(5.dp))
+            Icon(Icons.Rounded.GroupAdd, contentDescription = strings.swarmShort, tint = colors.accentLavender, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
               text = strings.swarmShort,
               style = MaterialTheme.typography.labelMedium,
               color = colors.accentLavender,
               fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
             )
           }
 
           Surface(
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(11.dp),
             color = colors.cardElevated,
             border = BorderStroke(1.dp, colors.border),
             modifier = Modifier
               .size(48.dp)
-              .clip(RoundedCornerShape(14.dp))
+              .clip(RoundedCornerShape(11.dp))
               .clickable(onClick = onOpenQr)
               .testTag("sidebar_qr_button"),
           ) {
             Box(contentAlignment = Alignment.Center) {
-              Icon(Icons.Rounded.QrCode2, contentDescription = strings.qrShort, tint = colors.accentSky, modifier = Modifier.size(22.dp))
+              Icon(Icons.Rounded.QrCode2, contentDescription = strings.qrShort, tint = colors.accentSky, modifier = Modifier.size(20.dp))
             }
           }
         }
       }
     }
 
-    // Clean Search Bar
+    // Compact Search Bar + Full-Width-Label Contacts Button
     Column(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 16.dp, vertical = 12.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
+        .padding(horizontal = 12.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        OutlinedTextField(
+        val searchInteraction = remember { MutableInteractionSource() }
+        @OptIn(ExperimentalMaterial3Api::class)
+        BasicTextField(
           value = uiState.searchQuery,
           onValueChange = {
             onSearchQueryChange(it)
             addPeerFeedback = null
           },
-          placeholder = { Text(strings.extra.searchChatsPlaceholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-          leadingIcon = {
-            Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(20.dp))
-          },
-          trailingIcon = {
-            if (uiState.searchQuery.isNotBlank()) {
-              IconButton(
-                onClick = {
-                  onSearchQueryChange("")
-                  addPeerFeedback = null
-                },
-                modifier = Modifier.size(48.dp),
-              ) {
-                Icon(Icons.Rounded.Close, contentDescription = strings.closeDesc, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
-              }
-            }
-          },
           singleLine = true,
-          textStyle = MaterialTheme.typography.bodyMedium,
-          colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = colors.accentTeal,
-            unfocusedBorderColor = colors.border,
-            focusedContainerColor = colors.cardElevated,
-            unfocusedContainerColor = colors.cardElevated,
-          ),
-          shape = RoundedCornerShape(16.dp),
+          textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
+          cursorBrush = SolidColor(colors.accentTeal),
+          interactionSource = searchInteraction,
           modifier = Modifier
-            .weight(0.65f)
+            .weight(1f)
+            .heightIn(min = 48.dp)
             .testTag("sidebar_search_input"),
-        )
+        ) { innerTextField ->
+          OutlinedTextFieldDefaults.DecorationBox(
+            value = uiState.searchQuery,
+            innerTextField = innerTextField,
+            enabled = true,
+            singleLine = true,
+            visualTransformation = VisualTransformation.None,
+            interactionSource = searchInteraction,
+            placeholder = {
+              Text(
+                text = strings.extra.searchChatsPlaceholder,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            },
+            leadingIcon = {
+              Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
+            },
+            trailingIcon = if (uiState.searchQuery.isNotBlank()) {
+              {
+                IconButton(
+                  onClick = {
+                    onSearchQueryChange("")
+                    addPeerFeedback = null
+                  },
+                  modifier = Modifier.size(48.dp),
+                ) {
+                  Icon(Icons.Rounded.Close, contentDescription = strings.closeDesc, tint = colors.textSecondary, modifier = Modifier.size(16.dp))
+                }
+              }
+            } else null,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+            container = {
+              OutlinedTextFieldDefaults.Container(
+                enabled = true,
+                isError = false,
+                interactionSource = searchInteraction,
+                colors = OutlinedTextFieldDefaults.colors(
+                  focusedBorderColor = colors.accentTeal,
+                  unfocusedBorderColor = colors.border,
+                  focusedContainerColor = colors.cardElevated,
+                  unfocusedContainerColor = colors.cardElevated,
+                ),
+                shape = RoundedCornerShape(12.dp),
+              )
+            },
+          )
+        }
 
         Button(
           onClick = onOpenContacts,
@@ -355,17 +604,16 @@ fun WorkspaceSidebar(
             containerColor = colors.accentSky,
             contentColor = colors.onAccent,
           ),
-          shape = RoundedCornerShape(16.dp),
-          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+          shape = RoundedCornerShape(12.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
           modifier = Modifier
-            .weight(0.35f)
-            .heightIn(min = 52.dp)
+            .heightIn(min = 48.dp)
             .testTag("sidebar_contacts_button"),
         ) {
           Icon(
             imageVector = Icons.Outlined.People,
             contentDescription = strings.extra.contactsBtnLabel,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(16.dp),
           )
           Spacer(modifier = Modifier.width(5.dp))
           Text(
@@ -373,7 +621,7 @@ fun WorkspaceSidebar(
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            softWrap = false,
           )
         }
       }
@@ -386,14 +634,14 @@ fun WorkspaceSidebar(
             }
           },
           colors = ButtonDefaults.buttonColors(containerColor = colors.accentTealSurface, contentColor = colors.accentTeal),
-          shape = RoundedCornerShape(14.dp),
+          shape = RoundedCornerShape(11.dp),
           modifier = Modifier
             .fillMaxWidth()
             .height(48.dp)
             .testTag("add_peer_from_search_button"),
         ) {
-          Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(modifier = Modifier.width(6.dp))
+          Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(5.dp))
           Text(strings.addAndStartDirectBtn, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
         }
       }
@@ -409,11 +657,11 @@ fun WorkspaceSidebar(
 
     HorizontalDivider(color = colors.divider)
 
-    // Scrollable Workspace List: Pending Requests (only when non-empty) + Wi-Fi Peers + Conversations
+    // Compact Scrollable Workspace List
     LazyColumn(
       modifier = Modifier.weight(1f).fillMaxWidth(),
-      contentPadding = PaddingValues(16.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
+      contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       if (uiState.pendingRequests.isNotEmpty()) {
         item(key = "pending_header", contentType = "pending_header") {
@@ -471,109 +719,6 @@ fun WorkspaceSidebar(
                         onDecline = { onDeclinePendingRequest(req.id) },
                         onBlock = { onBlockPendingRequest(req.id) },
                       )
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (uiState.lanDiscoveredPeers.isNotEmpty()) {
-        item(key = "lan_peers_strip", contentType = "lan_peers_strip") {
-          Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = colors.statusConnectedBg.copy(alpha = 0.55f),
-            border = BorderStroke(1.dp, colors.statusConnected.copy(alpha = 0.4f)),
-          ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .heightIn(min = 48.dp)
-                  .clip(MaterialTheme.shapes.small)
-                  .clickable { lanPeersExpanded = !lanPeersExpanded }
-                  .padding(vertical = 8.dp)
-                  .testTag("lan_peers_dropdown_toggle"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-              ) {
-                Row(
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
-                  modifier = Modifier.weight(1f),
-                ) {
-                  Icon(
-                    imageVector = Icons.Rounded.Wifi,
-                    contentDescription = null,
-                    tint = colors.statusConnected,
-                    modifier = Modifier.size(18.dp),
-                  )
-                  Text(
-                    text = strings.lanPeersTitle(uiState.lanDiscoveredPeers.size),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.statusConnected,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                }
-                Icon(
-                  imageVector = if (lanPeersExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                  contentDescription = strings.lanPeersTitle(uiState.lanDiscoveredPeers.size),
-                  tint = colors.statusConnected,
-                )
-              }
-
-              AnimatedVisibility(
-                visible = lanPeersExpanded,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-              ) {
-                Column(
-                  modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
-                  verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                  uiState.lanDiscoveredPeers.forEach { peer ->
-                    key(peer.peerId) {
-                      Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = colors.card.copy(alpha = 0.92f),
-                        modifier = Modifier
-                          .fillMaxWidth()
-                          .clip(MaterialTheme.shapes.small)
-                          .clickable { onCallLanPeer(peer) }
-                          .testTag("lan_peer_item_${peer.peerId}"),
-                      ) {
-                        Row(
-                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                          verticalAlignment = Alignment.CenterVertically,
-                          horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                          PeerAvatar(
-                            title = peer.displayName,
-                            seed = peer.peerId,
-                            avatarBase64 = avatarByPeerId[peer.peerId.lowercase()],
-                            presence = PresenceStatus.ONLINE,
-                            size = 38.dp,
-                            borderColor = colors.card,
-                          )
-                          Text(
-                            text = peer.displayName,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f),
-                          )
-                          Text(
-                            text = strings.autoPairShort,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.statusConnected,
-                            fontWeight = FontWeight.Bold,
-                          )
-                        }
-                      }
                     }
                   }
                 }
@@ -760,20 +905,20 @@ private fun ConversationRowItem(
   }
 
   Surface(
-    shape = MaterialTheme.shapes.medium,
+    shape = RoundedCornerShape(12.dp),
     color = if (isSelected) colors.cardElevated else colors.card,
     border = BorderStroke(1.dp, if (isSelected) colors.accentTeal.copy(alpha = 0.7f) else colors.border),
     shadowElevation = if (colors.isDark) 0.dp else 1.dp,
     modifier = Modifier
       .fillMaxWidth()
-      .clip(MaterialTheme.shapes.medium)
+      .clip(RoundedCornerShape(12.dp))
       .clickable(onClick = onClick)
       .testTag("conv_item_${conversation.id}"),
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       PeerAvatar(
         title = conversation.title,
@@ -781,13 +926,13 @@ private fun ConversationRowItem(
         avatarBase64 = if (isGroup) null else avatarBase64,
         presence = if (isGroup) null else conversation.presence,
         isGroup = isGroup,
-        size = 50.dp,
+        size = 42.dp,
         showPresenceDot = !isGroup,
         borderColor = if (isSelected) colors.cardElevated else colors.card,
         presenceDotTestTag = if (isGroup) null else "conv_status_dot_${conversation.id}",
       )
 
-      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.SpaceBetween,

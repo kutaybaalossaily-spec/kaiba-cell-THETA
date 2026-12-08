@@ -64,6 +64,7 @@ class DecentralizedRepository(
     val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
     val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
     val APP_LOCK_PIN_HASH = stringPreferencesKey("app_lock_pin_hash")
+    val CUSTOM_BOOTSTRAP_URL = stringPreferencesKey("custom_bootstrap_url")
   }
 
   val defaultRelays: List<DecentralizedRelayNode> = listOf(
@@ -167,6 +168,26 @@ class DecentralizedRepository(
     context.decentralizedDataStore.data.map { prefs ->
       crypto.decrypt(prefs[Keys.APP_LOCK_PIN_HASH].orEmpty()).isNotBlank()
     }.flowOn(Dispatchers.IO)
+
+  val customBootstrapUrlFlow: Flow<String> =
+    context.decentralizedDataStore.data.map { prefs ->
+      prefs[Keys.CUSTOM_BOOTSTRAP_URL].orEmpty().trim()
+    }.flowOn(Dispatchers.IO)
+
+  suspend fun getCustomBootstrapUrl(): String = withContext(Dispatchers.IO) {
+    customBootstrapUrlFlow.first()
+  }
+
+  suspend fun saveCustomBootstrapUrl(url: String) = withContext(Dispatchers.IO) {
+    val normalized = url.trim()
+    context.decentralizedDataStore.edit { prefs ->
+      if (normalized.isEmpty()) {
+        prefs.remove(Keys.CUSTOM_BOOTSTRAP_URL)
+      } else {
+        prefs[Keys.CUSTOM_BOOTSTRAP_URL] = normalized
+      }
+    }
+  }
 
   suspend fun getOrCreateIdentity(): LocalCryptoIdentity = withContext(Dispatchers.IO) {
     val prefs = context.decentralizedDataStore.data.first()
@@ -397,6 +418,7 @@ class DecentralizedRepository(
       put("contacts", runCatching { JSONArray(contactsRaw) }.getOrDefault(JSONArray()))
       put("blocked", runCatching { JSONArray(blockedRaw) }.getOrDefault(JSONArray()))
       put("relays", runCatching { JSONArray(prefs[Keys.RELAYS_JSON] ?: encodeRelays(defaultRelays)) }.getOrDefault(JSONArray()))
+      put("customBootstrapUrl", prefs[Keys.CUSTOM_BOOTSTRAP_URL].orEmpty())
       put("iceSettings", JSONObject().apply {
         put("enablePublicStun", prefs[Keys.ENABLE_PUBLIC_STUN] ?: true)
         put("customStunUrl", prefs[Keys.CUSTOM_STUN_URL].orEmpty())
@@ -437,6 +459,10 @@ class DecentralizedRepository(
         if (validatedRelays.isNotEmpty()) {
           prefs[Keys.RELAYS_JSON] = encodeRelays(validatedRelays)
         }
+      }
+      val importedBootstrap = obj.safeString("customBootstrapUrl", "").trim()
+      if (importedBootstrap.isNotEmpty()) {
+        prefs[Keys.CUSTOM_BOOTSTRAP_URL] = importedBootstrap
       }
       obj.optJSONObject("iceSettings")?.let { ice ->
         prefs[Keys.ENABLE_PUBLIC_STUN] = ice.safeBoolean("enablePublicStun", true)

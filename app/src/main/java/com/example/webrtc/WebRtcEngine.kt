@@ -37,7 +37,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -48,6 +51,10 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -76,7 +83,13 @@ import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
@@ -324,6 +337,135 @@ private class PeerSessionSlot(val peerKey: String) {
   val pendingRemoteCandidates: MutableList<IceCandidate> = java.util.Collections.synchronizedList(mutableListOf())
 }
 
+internal data class TurnServerCandidate(
+  val url: String,
+  val host: String,
+  val port: Int,
+  val username: String,
+  val password: String,
+) {
+  fun toIceServer(): PeerConnection.IceServer {
+    val builder = PeerConnection.IceServer.builder(url)
+    if (username.isNotBlank()) builder.setUsername(username)
+    if (password.isNotBlank()) builder.setPassword(password)
+    return builder.createIceServer()
+  }
+}
+
+internal data class TurnProbeResult(
+  val candidate: TurnServerCandidate,
+  val latencyMs: Long,
+)
+
+internal object SmartTurnSelector {
+  private val secureRandom = SecureRandom()
+
+  val DEFAULT_FALLBACK_TURN = TurnServerCandidate(
+    url = "turn:turn.jami.net:3478",
+    host = "turn.jami.net",
+    port = 3478,
+    username = "ring",
+    password = "ring",
+  )
+
+  val FREE_TURN_SERVERS: List<TurnServerCandidate> = listOf(
+    TurnServerCandidate(
+      url = "turn:openrelay.metered.ca:80",
+      host = "openrelay.metered.ca",
+      port = 80,
+      username = "openrelayproject",
+      password = "openrelayproject",
+    ),
+    TurnServerCandidate(
+      url = "turn:openrelay.metered.ca:443",
+      host = "openrelay.metered.ca",
+      port = 443,
+      username = "openrelayproject",
+      password = "openrelayproject",
+    ),
+    TurnServerCandidate(
+      url = "turn:relay1.expressturn.com:3478",
+      host = "relay1.expressturn.com",
+      port = 3478,
+      username = "expressturn",
+      password = "expressturn",
+    ),
+    DEFAULT_FALLBACK_TURN,
+  )
+
+  fun buildStunBindingRequest(): ByteArray {
+    val packet = ByteArray(20)
+    // RFC 5389 STUN Binding Request (0x0001), length 0x0000
+    packet[0] = 0x00
+    packet[1] = 0x01
+    packet[2] = 0x00
+    packet[3] = 0x00
+    // Magic Cookie: 0x2112A442
+    packet[4] = 0x21
+    packet[5] = 0x12
+    packet[6] = 0xA4.toByte()
+    packet[7] = 0x42
+    val tx = ByteArray(12)
+    secureRandom.nextBytes(tx)
+    System.arraycopy(tx, 0, packet, 8, 12)
+    return packet
+  }
+
+  suspend fun probeCandidateLatencyMs(
+    candidate: TurnServerCandidate,
+    timeoutMs: Int = 1100,
+  ): Long? = withContext(Dispatchers.IO) {
+    val address = runCatching { InetAddress.getByName(candidate.host) }.getOrNull()
+      ?: return@withContext null
+
+    // Primary: UDP STUN Binding Request via DatagramPacket
+    val udpLatency = runCatching {
+      DatagramSocket().use { socket ->
+        socket.soTimeout = timeoutMs
+        val reqBytes = buildStunBindingRequest()
+        val startNs = System.nanoTime()
+        socket.send(DatagramPacket(reqBytes, reqBytes.size, address, candidate.port))
+        val respBuf = ByteArray(512)
+        val respPacket = DatagramPacket(respBuf, respBuf.size)
+        socket.receive(respPacket)
+        if (respPacket.length >= 20) {
+          ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        } else {
+          null
+        }
+      }
+    }.getOrNull()
+
+    if (udpLatency != null) return@withContext udpLatency
+
+    // Fallback: TCP connect RTT (for port 443 / TCP-only relays or UDP-restricted networks)
+    runCatching {
+      Socket().use { tcpSocket ->
+        val startNs = System.nanoTime()
+        tcpSocket.connect(InetSocketAddress(address, candidate.port), timeoutMs)
+        ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+      }
+    }.getOrNull()
+  }
+
+  suspend fun rankTurnServers(
+    candidates: List<TurnServerCandidate> = FREE_TURN_SERVERS,
+    timeoutMs: Int = 1100,
+    probeFn: suspend (TurnServerCandidate) -> Long? = { probeCandidateLatencyMs(it, timeoutMs) },
+  ): List<TurnProbeResult> = coroutineScope {
+    candidates.map { candidate ->
+      async(Dispatchers.IO) {
+        val latency = withTimeoutOrNull(timeoutMs.toLong() + 400L) {
+          probeFn(candidate)
+        }
+        latency?.let { TurnProbeResult(candidate = candidate, latencyMs = it) }
+      }
+    }.awaitAll()
+      .filterNotNull()
+      .sortedBy { it.latencyMs }
+  }
+}
+
 /**
  * Multi-peer WebRTC engine supporting both 1:1 sessions (default [DEFAULT_PEER_KEY])
  * and multi-participant Swarm group sessions (`RTCPeerConnection` + `RTCDataChannel` per peer),
@@ -332,10 +474,14 @@ private class PeerSessionSlot(val peerKey: String) {
 class WebRtcEngine(context: Context) {
   companion object {
     const val DEFAULT_PEER_KEY = "primary"
+    private const val TAG_TURN_TEST = "TurnTest"
+    private const val TURN_CACHE_TTL_MS = 90_000L
     private const val MAX_FILE_CHUNKS = 4096
     private const val MAX_INCOMING_FILE_BUFFERS = 32
     private const val MAX_TRACKED_FILE_IDS = 512
     private const val MAX_DATA_CHANNEL_MESSAGE_BYTES = 4 * 1024 * 1024
+
+    internal val FREE_TURN_SERVERS: List<TurnServerCandidate> = SmartTurnSelector.FREE_TURN_SERVERS
 
     private val factoryInitLock = Any()
 
@@ -421,8 +567,22 @@ class WebRtcEngine(context: Context) {
 
   @Volatile
   private var isCallMediaAllowed: Boolean = false
+  @Volatile
   private var iceSettings: IceServerSettings = IceServerSettings()
+  @Volatile
+  private var hasIceSettingsLoadedFromRepo: Boolean = false
   val upnpPortMapper = UpnpPortMapper(appContext)
+
+  private val turnProbeMutex = Mutex()
+
+  @Volatile
+  private var cachedFastestTurnCandidate: TurnServerCandidate? = null
+
+  @Volatile
+  private var cachedRankedTurnCandidates: List<TurnServerCandidate> = emptyList()
+
+  @Volatile
+  private var cachedFastestTurnTimestampMillis: Long = 0L
 
   private val factoryLock = Any()
 
@@ -632,6 +792,7 @@ class WebRtcEngine(context: Context) {
 
   fun updateIceSettings(settings: IceServerSettings) {
     iceSettings = settings
+    hasIceSettingsLoadedFromRepo = true
   }
 
   fun setLocalPeerId(peerId: String) {
@@ -946,10 +1107,76 @@ class WebRtcEngine(context: Context) {
     _hasRemoteAudio.value = map.values.any { it.hasAudio }
   }
 
+  suspend fun findFastestTurnServer(): PeerConnection.IceServer = withContext(Dispatchers.IO) {
+    if (!hasIceSettingsLoadedFromRepo) {
+      runCatching { decentralizedRepo.iceSettingsFlow.first() }.getOrNull()?.let { loaded ->
+        if (!hasIceSettingsLoadedFromRepo) {
+          iceSettings = loaded
+          hasIceSettingsLoadedFromRepo = true
+        }
+      }
+    }
+    turnProbeMutex.withLock {
+      val ranked = SmartTurnSelector.rankTurnServers(FREE_TURN_SERVERS)
+      val winner = ranked.firstOrNull()
+      val selectedCandidate = winner?.candidate ?: SmartTurnSelector.DEFAULT_FALLBACK_TURN
+      val latencyMs = winner?.latencyMs ?: -1L
+      cachedFastestTurnCandidate = selectedCandidate
+      cachedRankedTurnCandidates = ranked.map { it.candidate }
+      cachedFastestTurnTimestampMillis = System.currentTimeMillis()
+      Log.d(TAG_TURN_TEST, "Fastest server is: ${selectedCandidate.url} with latency: $latencyMs ms")
+      selectedCandidate.toIceServer()
+    }
+  }
+
+  suspend fun ensureFastestTurnServer(maxCacheAgeMs: Long = TURN_CACHE_TTL_MS): PeerConnection.IceServer {
+    if (!hasIceSettingsLoadedFromRepo) {
+      withContext(Dispatchers.IO) {
+        runCatching { decentralizedRepo.iceSettingsFlow.first() }.getOrNull()?.let { loaded ->
+          if (!hasIceSettingsLoadedFromRepo) {
+            iceSettings = loaded
+            hasIceSettingsLoadedFromRepo = true
+          }
+        }
+      }
+    }
+    val cached = cachedFastestTurnCandidate
+    val ageMs = System.currentTimeMillis() - cachedFastestTurnTimestampMillis
+    if (cached != null && ageMs in 0L..maxCacheAgeMs) {
+      return cached.toIceServer()
+    }
+    return findFastestTurnServer()
+  }
+
   private fun buildIceServers(): List<PeerConnection.IceServer> {
     val servers = mutableListOf<PeerConnection.IceServer>()
+    val addedTurnUrls = HashSet<String>()
 
-    // 1. STUN (للاتصال المباشر على الشبكة المحلية)
+    // 1. إذا أدخل المستخدم خادم TURN مخصص (مثل Metered.ca)، نضعه كأول خادم في القائمة
+    val rawCustomTurn = iceSettings.customTurnUrl.trim()
+    val customTurnUsername = iceSettings.customTurnUsername.trim()
+    val customTurnPassword = iceSettings.customTurnCredential.trim()
+    if (rawCustomTurn.isNotBlank()) {
+      val customTurnUrl = if (
+        rawCustomTurn.startsWith("turn:", ignoreCase = true) ||
+        rawCustomTurn.startsWith("turns:", ignoreCase = true)
+      ) {
+        rawCustomTurn
+      } else {
+        "turn:$rawCustomTurn"
+      }
+      runCatching {
+        PeerConnection.IceServer.builder(customTurnUrl)
+          .setUsername(customTurnUsername)
+          .setPassword(customTurnPassword)
+          .createIceServer()
+      }.getOrNull()?.let { customIceServer ->
+        servers += customIceServer
+        addedTurnUrls.add(customTurnUrl)
+      }
+    }
+
+    // 2. STUN (للاتصال المباشر على الشبكة المحلية)
     servers += PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
     servers += PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
     servers += PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer()
@@ -961,26 +1188,31 @@ class WebRtcEngine(context: Context) {
       }
     }
 
-    // 2. TURN الافتراضي (Jami Fallback) - UDP و TCP معاً لضمان العمل على شبكات 4G
-    servers += PeerConnection.IceServer.builder("turn:turn.jami.net:3478?transport=udp")
-      .setUsername("ring")
-      .setPassword("ring")
-      .createIceServer()
+    // 3. خوادم TURN الافتراضية (OpenRelay / ExpressTURN / Jami) كخيار أساسي عند فراغ الحقول أو كاحتياطي
+    val primaryTurn = cachedFastestTurnCandidate ?: SmartTurnSelector.DEFAULT_FALLBACK_TURN
+    if (addedTurnUrls.add(primaryTurn.url)) {
+      servers += primaryTurn.toIceServer()
+    }
+    cachedRankedTurnCandidates.forEach { candidate ->
+      if (addedTurnUrls.add(candidate.url)) {
+        servers += candidate.toIceServer()
+      }
+    }
 
-    servers += PeerConnection.IceServer.builder("turn:turn.jami.net:3478?transport=tcp")
-      .setUsername("ring")
-      .setPassword("ring")
-      .createIceServer()
-
-    // 3. TURN مخصص (إذا أدخله المستخدم في الإعدادات)
-    val customTurn = iceSettings.customTurnUrl.trim()
-    if (customTurn.startsWith("turn:", ignoreCase = true) || customTurn.startsWith("turns:", ignoreCase = true)) {
-      runCatching {
-        val builder = PeerConnection.IceServer.builder(customTurn)
-        if (iceSettings.customTurnUsername.isNotBlank()) builder.setUsername(iceSettings.customTurnUsername.trim())
-        if (iceSettings.customTurnCredential.isNotBlank()) builder.setPassword(iceSettings.customTurnCredential.trim())
-        builder.createIceServer()
-      }.getOrNull()?.let { servers += it }
+    // 4. TURN احتياطي ثابت (Jami UDP + TCP) لضمان العمل على شبكات 4G حتى في حال تعذر التخصيص
+    if (addedTurnUrls.add("turn:turn.jami.net:3478?transport=udp") &&
+      !addedTurnUrls.contains("turn:turn.jami.net:3478")
+    ) {
+      servers += PeerConnection.IceServer.builder("turn:turn.jami.net:3478?transport=udp")
+        .setUsername("ring")
+        .setPassword("ring")
+        .createIceServer()
+    }
+    if (addedTurnUrls.add("turn:turn.jami.net:3478?transport=tcp")) {
+      servers += PeerConnection.IceServer.builder("turn:turn.jami.net:3478?transport=tcp")
+        .setUsername("ring")
+        .setPassword("ring")
+        .createIceServer()
     }
 
     return servers
@@ -990,6 +1222,13 @@ class WebRtcEngine(context: Context) {
     val slot = getOrCreateSlot(peerKey)
     slot.peerConnection?.let { return it }
     upnpPortMapper.ensurePortMappedAsync()
+    if (cachedFastestTurnCandidate == null ||
+      (System.currentTimeMillis() - cachedFastestTurnTimestampMillis) > TURN_CACHE_TTL_MS
+    ) {
+      scope.launch(Dispatchers.IO) {
+        runCatching { ensureFastestTurnServer() }
+      }
+    }
 
     val rtcConfig = PeerConnection.RTCConfiguration(buildIceServers()).apply {
       sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN

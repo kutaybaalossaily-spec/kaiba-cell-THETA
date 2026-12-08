@@ -56,6 +56,7 @@ enum class AppThemeMode(val arabicLabel: String, val englishLabel: String) {
 }
 
 enum class MessageDeliveryState(val symbol: String, val rank: Int) {
+  PENDING("⏳", 0),
   SENDING("⏳", 0),
   SENT("✓", 1),
   DELIVERED("✓✓", 2),
@@ -312,6 +313,8 @@ data class SignalingUiState(
   val activeRemotePeerId: String = "",
   val activePeerSessionCount: Int = 0,
   val iceSettings: IceServerSettings = IceServerSettings(),
+  val customBootstrapUrl: String = "",
+  val isLocalNetworkConnected: Boolean = false,
 )
 
 enum class SettingsTab(val arabicLabel: String) {
@@ -391,6 +394,9 @@ data class MirsalUiState(
   val mediaAccess: MediaAccessState = MediaAccessState(),
   val mediaDevices: MediaDevicesState = MediaDevicesState(),
   val signaling: SignalingUiState = SignalingUiState(),
+  val customTurnUrl: String = "",
+  val customTurnUsername: String = "",
+  val customTurnPassword: String = "",
   val isDataChannelOpen: Boolean = false,
   val showDetailsDrawer: Boolean = false,
   val showSettingsModal: Boolean = false,

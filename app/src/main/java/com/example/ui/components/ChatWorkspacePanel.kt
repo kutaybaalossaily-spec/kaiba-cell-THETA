@@ -11,6 +11,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,6 +34,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -96,6 +99,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -104,6 +108,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -265,7 +270,7 @@ fun ChatWorkspacePanel(
       .fillMaxSize()
       .background(colors.chatCanvas),
   ) {
-    // Clean Chat Header Bar
+    // Balanced Compact Chat Header Bar
     Surface(
       color = colors.surface,
       border = BorderStroke(1.dp, colors.divider),
@@ -274,16 +279,21 @@ fun ChatWorkspacePanel(
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .padding(horizontal = 10.dp, vertical = 10.dp),
+          .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
       ) {
         if (showBackButton) {
           IconButton(
             onClick = onBackToSidebar,
             modifier = Modifier.size(48.dp).testTag("chat_back_button"),
           ) {
-            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = strings.backToChatsDesc, tint = colors.textPrimary)
+            Icon(
+              Icons.AutoMirrored.Rounded.ArrowBack,
+              contentDescription = strings.backToChatsDesc,
+              tint = colors.textPrimary,
+              modifier = Modifier.size(20.dp),
+            )
           }
         }
 
@@ -296,21 +306,23 @@ fun ChatWorkspacePanel(
             }?.avatarBase64
           }
         }
+        Spacer(modifier = Modifier.width(2.dp))
         PeerAvatar(
           title = activeConversation.title,
           seed = activeConversation.peerId.ifBlank { activeConversation.id },
           avatarBase64 = activePeerAvatarBase64,
           presence = if (activeConversation.type == ConversationType.SWARM_GROUP) null else activeConversation.presence,
           isGroup = activeConversation.type == ConversationType.SWARM_GROUP,
-          size = 42.dp,
+          size = 36.dp,
           showPresenceDot = activeConversation.type != ConversationType.SWARM_GROUP,
           borderColor = colors.surface,
         )
+        Spacer(modifier = Modifier.width(6.dp))
 
         Column(modifier = Modifier.weight(1f)) {
           Text(
             text = activeConversation.title,
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.Bold,
             color = colors.textPrimary,
             maxLines = 1,
@@ -318,7 +330,7 @@ fun ChatWorkspacePanel(
           )
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
           ) {
             if (typingBannerText != null) {
               Text(
@@ -335,9 +347,11 @@ fun ChatWorkspacePanel(
                 text = strings.swarmGroupMeta(activeConversation.members.size, activeConversation.cellKey),
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.accentLavender,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             } else {
-              PresenceDot(presence = activeConversation.presence, size = 8.dp, borderColor = colors.surface)
+              PresenceDot(presence = activeConversation.presence, size = 7.dp, borderColor = colors.surface)
               Text(
                 text = presenceLabel(activeConversation.presence, uiState.appLanguage),
                 style = MaterialTheme.typography.labelSmall,
@@ -346,6 +360,8 @@ fun ChatWorkspacePanel(
                 } else {
                   colors.textSecondary
                 },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             }
           }
@@ -358,7 +374,12 @@ fun ChatWorkspacePanel(
           androidx.compose.runtime.CompositionLocalProvider(
             androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr
           ) {
-            Icon(Icons.Rounded.Call, contentDescription = strings.audioCallDesc, tint = colors.accentTeal)
+            Icon(
+              Icons.Rounded.Call,
+              contentDescription = strings.audioCallDesc,
+              tint = colors.accentTeal,
+              modifier = Modifier.size(20.dp),
+            )
           }
         }
         IconButton(
@@ -368,7 +389,12 @@ fun ChatWorkspacePanel(
           androidx.compose.runtime.CompositionLocalProvider(
             androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr
           ) {
-            Icon(Icons.Rounded.Videocam, contentDescription = strings.videoCallDesc, tint = colors.accentSky)
+            Icon(
+              Icons.Rounded.Videocam,
+              contentDescription = strings.videoCallDesc,
+              tint = colors.accentSky,
+              modifier = Modifier.size(20.dp),
+            )
           }
         }
         IconButton(
@@ -379,6 +405,7 @@ fun ChatWorkspacePanel(
             imageVector = Icons.Rounded.Timer,
             contentDescription = strings.extra.disappearingTimerDesc,
             tint = if (activeConversation.disappearingDurationMillis > 0L) colors.accentTeal else colors.textSecondary,
+            modifier = Modifier.size(20.dp),
           )
         }
         IconButton(
@@ -389,6 +416,7 @@ fun ChatWorkspacePanel(
             imageVector = Icons.Rounded.Info,
             contentDescription = strings.detailsAndMembersDesc,
             tint = if (uiState.showDetailsDrawer) colors.accentTeal else colors.textSecondary,
+            modifier = Modifier.size(20.dp),
           )
         }
       }
@@ -404,9 +432,9 @@ fun ChatWorkspacePanel(
         Row(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 5.dp),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           Text(
             text = strings.extra.unsavedPeerHint,
@@ -422,14 +450,14 @@ fun ChatWorkspacePanel(
               containerColor = colors.accentTeal,
               contentColor = colors.onAccent,
             ),
-            shape = RoundedCornerShape(12.dp),
-            contentPadding = PaddingValues(horizontal = 12.dp),
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp),
             modifier = Modifier
               .height(48.dp)
               .testTag("chat_add_to_contacts_button"),
           ) {
-            Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
+            Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(5.dp))
             Text(
               text = strings.extra.addToContactsBtn,
               style = MaterialTheme.typography.labelMedium,
@@ -459,15 +487,15 @@ fun ChatWorkspacePanel(
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+              .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             Icon(
               imageVector = Icons.Rounded.PushPin,
               contentDescription = null,
               tint = colors.accentLavender,
-              modifier = Modifier.size(18.dp),
+              modifier = Modifier.size(16.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
               Text(
@@ -504,8 +532,8 @@ fun ChatWorkspacePanel(
     LazyColumn(
       state = listState,
       modifier = Modifier.weight(1f).fillMaxWidth(),
-      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
+      contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
       items(
         items = messages,
@@ -586,7 +614,7 @@ fun ChatWorkspacePanel(
       }
     }
 
-    // Composer Bar
+    // Slimmer Compact Composer Bar
     Surface(
       color = colors.surface,
       border = BorderStroke(1.dp, colors.divider),
@@ -594,8 +622,8 @@ fun ChatWorkspacePanel(
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+          .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
       ) {
         uiState.replyingToMessage?.let { reply ->
           Surface(
@@ -605,7 +633,7 @@ fun ChatWorkspacePanel(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Row(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -624,7 +652,7 @@ fun ChatWorkspacePanel(
                   overflow = TextOverflow.Ellipsis,
                 )
               }
-              IconButton(onClick = onCancelReply, modifier = Modifier.size(32.dp)) {
+              IconButton(onClick = onCancelReply, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Rounded.Close, contentDescription = strings.cancelReplyDesc, tint = colors.textSecondary, modifier = Modifier.size(16.dp))
               }
             }
@@ -639,11 +667,11 @@ fun ChatWorkspacePanel(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Row(
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = colors.statusError)
+              Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = colors.statusError, modifier = Modifier.size(20.dp))
               Text(
                 text = strings.recordingVoiceLabel(formatCallDuration(uiState.voiceRecording.elapsedSeconds)),
                 fontFamily = JetBrainsMonoFamily,
@@ -653,16 +681,16 @@ fun ChatWorkspacePanel(
               )
               IconButton(
                 onClick = onCancelVoiceRecording,
-                modifier = Modifier.size(40.dp).testTag("cancel_voice_note_button"),
+                modifier = Modifier.size(48.dp).testTag("cancel_voice_note_button"),
               ) {
-                Icon(Icons.Rounded.DeleteOutline, contentDescription = strings.cancelRecordingDesc, tint = colors.statusError)
+                Icon(Icons.Rounded.DeleteOutline, contentDescription = strings.cancelRecordingDesc, tint = colors.statusError, modifier = Modifier.size(20.dp))
               }
               IconButton(
                 onClick = onStopAndSendVoiceNote,
                 colors = IconButtonDefaults.iconButtonColors(containerColor = colors.accentTeal, contentColor = colors.onAccent),
-                modifier = Modifier.size(44.dp).testTag("send_voice_note_button"),
+                modifier = Modifier.size(48.dp).testTag("send_voice_note_button"),
               ) {
-                Icon(Icons.Rounded.Stop, contentDescription = strings.stopAndSendVoiceDesc)
+                Icon(Icons.Rounded.Stop, contentDescription = strings.stopAndSendVoiceDesc, modifier = Modifier.size(20.dp))
               }
             }
           }
@@ -670,34 +698,70 @@ fun ChatWorkspacePanel(
           Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
           ) {
             IconButton(
               onClick = onAttachFileClick,
-              modifier = Modifier.size(46.dp).testTag("attach_file_button"),
+              modifier = Modifier.size(48.dp).testTag("attach_file_button"),
             ) {
-              Icon(Icons.Rounded.AttachFile, contentDescription = strings.attachFileDesc, tint = colors.accentSky)
+              Icon(
+                Icons.Rounded.AttachFile,
+                contentDescription = strings.attachFileDesc,
+                tint = colors.accentSky,
+                modifier = Modifier.size(20.dp),
+              )
             }
 
-            OutlinedTextField(
+            val messageInteraction = remember { MutableInteractionSource() }
+            @OptIn(ExperimentalMaterial3Api::class)
+            BasicTextField(
               value = uiState.draftMessage,
               onValueChange = onDraftChange,
-              placeholder = { Text(strings.messagePlaceholder(activeConversation.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
               singleLine = false,
               maxLines = 4,
               keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-              colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = colors.accentTeal,
-                unfocusedBorderColor = colors.border,
-                focusedContainerColor = colors.cardElevated,
-                unfocusedContainerColor = colors.cardElevated,
-              ),
-              shape = RoundedCornerShape(22.dp),
+              textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
+              cursorBrush = SolidColor(colors.accentTeal),
+              interactionSource = messageInteraction,
               modifier = Modifier
                 .weight(1f)
+                .heightIn(min = 44.dp)
                 .focusRequester(inputFocusRequester)
                 .testTag("chat_message_input"),
-            )
+            ) { innerTextField ->
+              OutlinedTextFieldDefaults.DecorationBox(
+                value = uiState.draftMessage,
+                innerTextField = innerTextField,
+                enabled = true,
+                singleLine = false,
+                visualTransformation = VisualTransformation.None,
+                interactionSource = messageInteraction,
+                placeholder = {
+                  Text(
+                    text = strings.messagePlaceholder(activeConversation.title),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                container = {
+                  OutlinedTextFieldDefaults.Container(
+                    enabled = true,
+                    isError = false,
+                    interactionSource = messageInteraction,
+                    colors = OutlinedTextFieldDefaults.colors(
+                      focusedBorderColor = colors.accentTeal,
+                      unfocusedBorderColor = colors.border,
+                      focusedContainerColor = colors.cardElevated,
+                      unfocusedContainerColor = colors.cardElevated,
+                    ),
+                    shape = RoundedCornerShape(18.dp),
+                  )
+                },
+              )
+            }
 
             if (uiState.draftMessage.isBlank()) {
               IconButton(
@@ -711,7 +775,7 @@ fun ChatWorkspacePanel(
                 androidx.compose.runtime.CompositionLocalProvider(
                   androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr
                 ) {
-                  Icon(Icons.Rounded.Mic, contentDescription = strings.recordVoiceDesc)
+                  Icon(Icons.Rounded.Mic, contentDescription = strings.recordVoiceDesc, modifier = Modifier.size(20.dp))
                 }
               }
             } else {
@@ -727,7 +791,7 @@ fun ChatWorkspacePanel(
                 ),
                 modifier = Modifier.size(48.dp).testTag("send_chat_button"),
               ) {
-                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = strings.sendDesc)
+                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = strings.sendDesc, modifier = Modifier.size(20.dp))
               }
             }
           }
@@ -1251,10 +1315,10 @@ private fun ChatMessageBubble(
   }
   val bubbleShape = remember(message.isLocal) {
     RoundedCornerShape(
-      topStart = 16.dp,
-      topEnd = 16.dp,
-      bottomStart = if (message.isLocal) 16.dp else 4.dp,
-      bottomEnd = if (message.isLocal) 4.dp else 16.dp,
+      topStart = 12.dp,
+      topEnd = 12.dp,
+      bottomStart = if (message.isLocal) 12.dp else 4.dp,
+      bottomEnd = if (message.isLocal) 4.dp else 12.dp,
     )
   }
 
@@ -1268,7 +1332,7 @@ private fun ChatMessageBubble(
       border = BorderStroke(1.dp, bubbleBorder),
       shadowElevation = if (colors.isDark) 0.dp else 1.dp,
       modifier = Modifier
-        .widthIn(max = 320.dp)
+        .widthIn(max = 310.dp)
         .clip(bubbleShape)
         .combinedClickable(
           onClick = {},
@@ -1276,8 +1340,8 @@ private fun ChatMessageBubble(
         ),
     ) {
       Column(
-        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
       ) {
         if (!message.isLocal || isGroup) {
           Row(
@@ -1304,12 +1368,12 @@ private fun ChatMessageBubble(
 
         if (!message.replyToPreview.isNullOrBlank()) {
           Surface(
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(7.dp),
             color = colors.quoteSurface,
             border = BorderStroke(1.dp, colors.accentTeal.copy(alpha = 0.35f)),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)) {
               Text(
                 text = message.replyToSender ?: strings.replyFallback,
                 style = MaterialTheme.typography.labelSmall,
@@ -1338,10 +1402,30 @@ private fun ChatMessageBubble(
           )
         }
 
-        if (message.text.isNotBlank() &&
-          message.attachment?.fileName != message.text &&
-          message.attachment?.isViewOnce != true
-        ) {
+        val showMessageBodyText = remember(message.text, message.attachment, strings.voiceNoteTitle) {
+          val trimmedText = message.text.trim()
+          if (trimmedText.isBlank()) {
+            false
+          } else {
+            val att = message.attachment
+            if (att == null) {
+              true
+            } else if (att.isViewOnce) {
+              false
+            } else {
+              val cleanFileName = att.fileName.trim()
+              val baseName = cleanFileName.substringAfterLast('/').trim()
+              val isDuplicateAttachmentLabel =
+                trimmedText.equals(cleanFileName, ignoreCase = true) ||
+                  trimmedText.equals(baseName, ignoreCase = true) ||
+                  trimmedText.equals("مرفق: $cleanFileName", ignoreCase = true) ||
+                  trimmedText.equals("Attachment: $cleanFileName", ignoreCase = true) ||
+                  (att.isVoiceNote && (trimmedText.equals(strings.voiceNoteTitle.trim(), ignoreCase = true) || trimmedText.startsWith("Voice note", ignoreCase = true) || trimmedText.startsWith("رسالة صوتية")))
+              !isDuplicateAttachmentLabel
+            }
+          }
+        }
+        if (showMessageBodyText) {
           Text(
             text = message.text,
             style = MaterialTheme.typography.bodyMedium,
@@ -1430,13 +1514,17 @@ private fun ChatMessageBubble(
               Text(
                 text = message.deliveryState.symbol,
                 style = MaterialTheme.typography.labelSmall.copy(
-                  letterSpacing = if (message.deliveryState == MessageDeliveryState.SENDING) 0.sp else (-1).sp,
+                  letterSpacing = if (
+                    message.deliveryState == MessageDeliveryState.PENDING ||
+                    message.deliveryState == MessageDeliveryState.SENDING
+                  ) 0.sp else (-1).sp,
                   fontWeight = FontWeight.ExtraBold,
                 ),
                 color = when (message.deliveryState) {
                   MessageDeliveryState.READ -> colors.readTick
                   MessageDeliveryState.DELIVERED -> colors.sentTick
                   MessageDeliveryState.SENT -> colors.textSecondary
+                  MessageDeliveryState.PENDING,
                   MessageDeliveryState.SENDING -> colors.textMuted
                 },
                 modifier = Modifier.testTag("msg_ticks_${message.id}"),
@@ -1686,17 +1774,17 @@ private fun AttachmentBubbleContent(
     }
     attachment.isVoiceNote -> {
       Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = colors.quoteSurface,
         border = BorderStroke(1.dp, colors.accentTeal.copy(alpha = 0.35f)),
         modifier = Modifier
           .fillMaxWidth()
-          .clip(RoundedCornerShape(12.dp))
+          .clip(RoundedCornerShape(10.dp))
           .clickable(enabled = hasLocalFile, onClick = onTogglePlay)
           .testTag("voice_note_bubble_${attachment.id}"),
       ) {
         Row(
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1726,7 +1814,7 @@ private fun AttachmentBubbleContent(
               color = if (hasLocalFile) colors.accentTeal else colors.textMuted,
             )
           }
-          Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = colors.accentSky)
+          Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
         }
       }
     }
@@ -1737,26 +1825,26 @@ private fun AttachmentBubbleContent(
         else -> Icons.Rounded.InsertDriveFile
       }
       Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(10.dp),
         color = colors.quoteSurface,
         border = BorderStroke(1.dp, colors.accentSky.copy(alpha = 0.45f)),
         modifier = Modifier.fillMaxWidth(),
       ) {
         Column(
-          modifier = Modifier.padding(12.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.padding(9.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             Surface(
               shape = CircleShape,
               color = colors.accentSkySurface,
-              modifier = Modifier.size(40.dp),
+              modifier = Modifier.size(34.dp),
             ) {
               Box(contentAlignment = Alignment.Center) {
-                Icon(mediaIcon, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(20.dp))
+                Icon(mediaIcon, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
               }
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -1765,7 +1853,7 @@ private fun AttachmentBubbleContent(
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = colors.textPrimary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
               )
               Text(
@@ -1784,8 +1872,8 @@ private fun AttachmentBubbleContent(
               containerColor = colors.accentSky,
               contentColor = colors.onAccent,
             ),
-            shape = RoundedCornerShape(12.dp),
-            contentPadding = PaddingValues(horizontal = 12.dp),
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp),
             modifier = Modifier
               .fillMaxWidth()
               .height(48.dp)
@@ -1793,7 +1881,7 @@ private fun AttachmentBubbleContent(
           ) {
             if (attachment.isDownloading) {
               CircularProgressIndicator(
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
                 strokeWidth = 2.dp,
                 color = colors.onAccent,
               )
@@ -1803,7 +1891,7 @@ private fun AttachmentBubbleContent(
                 fontWeight = FontWeight.Bold,
               )
             } else {
-              Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+              Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
               Text(
                 text = "  ${strings.extra.downloadMediaBtn}",
                 style = MaterialTheme.typography.labelLarge,
@@ -1823,10 +1911,10 @@ private fun AttachmentBubbleContent(
         }
       }
       Column(
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
         modifier = Modifier
           .fillMaxWidth()
-          .clip(RoundedCornerShape(12.dp))
+          .clip(RoundedCornerShape(10.dp))
           .clickable {
             openFileExternally(
               context = context,
@@ -1842,26 +1930,26 @@ private fun AttachmentBubbleContent(
           contentScale = ContentScale.Crop,
           modifier = Modifier
             .fillMaxWidth()
-            .height(160.dp)
-            .clip(RoundedCornerShape(12.dp)),
+            .height(140.dp)
+            .clip(RoundedCornerShape(10.dp)),
         )
         Text(
           text = attachment.fileName,
           style = MaterialTheme.typography.labelSmall,
           color = colors.textSecondary,
-          maxLines = 1,
+          maxLines = 2,
           overflow = TextOverflow.Ellipsis,
         )
       }
     }
     else -> {
       Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = colors.quoteSurface,
         border = BorderStroke(1.dp, colors.accentSky.copy(alpha = 0.35f)),
         modifier = Modifier
           .fillMaxWidth()
-          .clip(RoundedCornerShape(12.dp))
+          .clip(RoundedCornerShape(10.dp))
           .clickable(enabled = hasLocalFile) {
             openFileExternally(
               context = context,
@@ -1872,7 +1960,7 @@ private fun AttachmentBubbleContent(
           .testTag("open_file_attachment_${attachment.id}"),
       ) {
         Row(
-          modifier = Modifier.fillMaxWidth().padding(10.dp),
+          modifier = Modifier.fillMaxWidth().padding(8.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1880,13 +1968,14 @@ private fun AttachmentBubbleContent(
             imageVector = if (attachment.mimeType.startsWith("video/")) Icons.Rounded.Videocam else Icons.Rounded.InsertDriveFile,
             contentDescription = attachment.fileName,
             tint = colors.accentSky,
+            modifier = Modifier.size(20.dp),
           )
           Column(modifier = Modifier.weight(1f)) {
             Text(
               text = attachment.fileName,
               style = MaterialTheme.typography.labelMedium,
               color = colors.textPrimary,
-              maxLines = 1,
+              maxLines = 2,
               overflow = TextOverflow.Ellipsis,
             )
             Text(

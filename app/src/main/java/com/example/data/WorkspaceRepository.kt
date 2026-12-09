@@ -2,6 +2,8 @@ package com.example.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -185,6 +187,8 @@ class WorkspaceRepository(private val context: Context) {
   companion object {
     private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
     private const val PUBLIC_FOLDER_NAME = "Kaiba Cell"
+    private const val IMAGE_COMPRESS_THRESHOLD_BYTES = 350L * 1024L
+    private const val MAX_IMAGE_DIMENSION_PX = 1600
   }
 
   fun readAttachmentBytesSync(pathOrUri: String): ByteArray? {
@@ -479,34 +483,115 @@ class WorkspaceRepository(private val context: Context) {
         return@runCatching null
       }
 
+      val (finalFile, finalFileName, finalMimeType) = compressOversizedImageOffMain(
+        sourceFile = destFile,
+        originalFileName = fileName,
+        mimeType = mimeType,
+      )
+      totalBytes = finalFile.length()
+
       val isCameraOrAppLocalUri = uri.authority == "${context.packageName}.fileprovider" || uri.scheme == "file"
       val publicSavedPathOrUri = if (!isViewOnce && isCameraOrAppLocalUri) {
         saveStreamToPublicStorage(
-          uniqueFileName = "${id.take(8)}_$safeName",
-          mimeType = mimeType,
-          sourceFile = destFile,
-          isImage = mimeType.startsWith("image/"),
+          uniqueFileName = "${id.take(8)}_${finalFile.name.substringAfter('_', safeName)}",
+          mimeType = finalMimeType,
+          sourceFile = finalFile,
+          isImage = finalMimeType.startsWith("image/"),
         )
       } else {
         null
       }
 
       val resolvedLocalPath = if (!publicSavedPathOrUri.isNullOrBlank()) {
-        runCatching { destFile.delete() }
+        runCatching { finalFile.delete() }
         publicSavedPathOrUri
       } else {
-        destFile.absolutePath
+        finalFile.absolutePath
       }
 
       AttachmentInfo(
         id = id,
-        fileName = fileName,
-        mimeType = mimeType,
+        fileName = finalFileName,
+        mimeType = finalMimeType,
         sizeBytes = totalBytes,
         localPathOrUri = resolvedLocalPath,
         isVoiceNote = false,
       )
     }.getOrNull()
+  }
+
+  private suspend fun compressOversizedImageOffMain(
+    sourceFile: File,
+    originalFileName: String,
+    mimeType: String,
+  ): Triple<File, String, String> = withContext(Dispatchers.Default) {
+    val shouldCompress = mimeType.startsWith("image/", ignoreCase = true) &&
+      !mimeType.contains("gif", ignoreCase = true) &&
+      !mimeType.contains("svg", ignoreCase = true) &&
+      sourceFile.length() > IMAGE_COMPRESS_THRESHOLD_BYTES
+    if (!shouldCompress) {
+      return@withContext Triple(sourceFile, originalFileName, mimeType)
+    }
+
+    var decoded: Bitmap? = null
+    var scaled: Bitmap? = null
+    val compressedTemp = File(sourceFile.parentFile, "${sourceFile.nameWithoutExtension}_cmp.jpg")
+    try {
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
+      val origW = bounds.outWidth
+      val origH = bounds.outHeight
+      if (origW <= 0 || origH <= 0) {
+        return@withContext Triple(sourceFile, originalFileName, mimeType)
+      }
+
+      var sampleSize = 1
+      while ((origW / sampleSize) > MAX_IMAGE_DIMENSION_PX || (origH / sampleSize) > MAX_IMAGE_DIMENSION_PX) {
+        sampleSize *= 2
+      }
+      val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
+      decoded = BitmapFactory.decodeFile(sourceFile.absolutePath, decodeOpts)
+        ?: return@withContext Triple(sourceFile, originalFileName, mimeType)
+
+      val maxCurrentDim = maxOf(decoded.width, decoded.height)
+      val bitmapToEncode = if (maxCurrentDim > MAX_IMAGE_DIMENSION_PX) {
+        val ratio = MAX_IMAGE_DIMENSION_PX.toFloat() / maxCurrentDim.toFloat()
+        val targetW = (decoded.width * ratio).toInt().coerceAtLeast(1)
+        val targetH = (decoded.height * ratio).toInt().coerceAtLeast(1)
+        Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also { scaled = it }
+      } else {
+        decoded
+      }
+
+      val compressedOk = compressedTemp.outputStream().use { out ->
+        val ok = bitmapToEncode.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        out.flush()
+        ok
+      }
+
+      if (compressedOk && compressedTemp.exists() && compressedTemp.length() in 1L until sourceFile.length()) {
+        val targetFile = File(sourceFile.parentFile, "${sourceFile.nameWithoutExtension}.jpg")
+        if (targetFile != sourceFile && compressedTemp.renameTo(targetFile)) {
+          runCatching { sourceFile.delete() }
+          val baseName = originalFileName.substringBeforeLast('.').ifBlank { originalFileName }
+          return@withContext Triple(targetFile, "$baseName.jpg", "image/jpeg")
+        } else if (sourceFile.delete() && compressedTemp.renameTo(sourceFile)) {
+          val baseName = originalFileName.substringBeforeLast('.').ifBlank { originalFileName }
+          return@withContext Triple(sourceFile, "$baseName.jpg", "image/jpeg")
+        }
+      }
+      runCatching { compressedTemp.delete() }
+      Triple(sourceFile, originalFileName, mimeType)
+    } catch (_: Throwable) {
+      runCatching { compressedTemp.delete() }
+      Triple(sourceFile, originalFileName, mimeType)
+    } finally {
+      if (scaled != null && scaled !== decoded) runCatching { scaled?.recycle() }
+      runCatching { decoded?.recycle() }
+    }
   }
 
   suspend fun copyUriToLocalAttachment(

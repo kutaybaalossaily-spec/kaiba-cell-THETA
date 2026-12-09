@@ -56,6 +56,8 @@ import com.example.model.MediaAccessState
 import com.example.model.MessageDeliveryState
 import com.example.model.MirsalUiState
 import com.example.model.NetworkPathType
+import com.example.model.NetworkQualityInfo
+import com.example.model.NetworkQualityLevel
 import com.example.model.PendingRequest
 import com.example.model.PresenceStatus
 import com.example.model.SettingsTab
@@ -77,6 +79,8 @@ import com.example.signaling.WebSocketSignalingTransport
 import com.example.signaling.safeString
 import com.example.telecom.KaibaConnection
 import com.example.telecom.KaibaConnectionService
+import com.example.ui.theme.formatAttachmentKindLabel
+import com.example.ui.theme.stringsFor
 import com.example.webrtc.WebRtcEngine
 import com.example.webrtc.WebRtcEvent
 import android.util.Log
@@ -100,7 +104,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -168,6 +174,8 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   private val autoPairingInFlight = ConcurrentHashMap<String, Long>()
   private val processedReactionEvents = ConcurrentHashMap<String, Long>()
   private val workspacePersistMutex = Mutex()
+  private var persistDebounceJob: Job? = null
+  private val fileTransferSemaphore = Semaphore(2)
   private val isFlushingTextOutgoing = AtomicBoolean(false)
   private val pendingTextFlushRequested = AtomicBoolean(false)
   private val isFlushingFileOutgoing = AtomicBoolean(false)
@@ -220,6 +228,11 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   @Volatile
   private var activeTelecomConnection: KaibaConnection? = null
 
+  @Volatile
+  private var lastNetworkQualityUiUpdateMs: Long = 0L
+  @Volatile
+  private var lastRemoteNetQualityUiUpdateMs: Long = 0L
+
   companion object {
     private const val CALL_RING_TIMEOUT_MS = 30_000L
     private const val INCOMING_RING_BACKUP_TIMEOUT_MS = 32_000L
@@ -228,6 +241,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     private const val MAX_FILE_TRANSFER_BYTES = 20L * 1024L * 1024L
     private const val FILE_SEND_TIMEOUT_MS = 60_000L
     private const val MAX_FILE_FLUSH_RETRIES = 3
+    private const val UI_EVENT_THROTTLE_MS = 300L
     private const val KAIBA_PHONE_ACCOUNT_ID = "kaiba_cell_self_managed_account"
     private const val KAIBA_CALL_URI_SCHEME = "kaibacell"
 
@@ -563,19 +577,25 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   }
 
   private fun persistWorkspaceAsync() {
-    engineScope.launch(Dispatchers.IO) {
-      workspacePersistMutex.withLock {
-        val state = _uiState.value
-        val cleanSnapshot = workspaceRepo.deduplicateWorkspaceSnapshot(
-          WorkspaceSnapshot(
-            conversations = state.conversations,
-            messagesByConversation = state.messagesByConversation,
-            pendingRequests = state.pendingRequests,
-          )
+    persistDebounceJob?.cancel()
+    persistDebounceJob = engineScope.launch(Dispatchers.IO) {
+      delay(350L)
+      persistWorkspaceImmediate()
+    }
+  }
+
+  private suspend fun persistWorkspaceImmediate() {
+    workspacePersistMutex.withLock {
+      val state = _uiState.value
+      val cleanSnapshot = workspaceRepo.deduplicateWorkspaceSnapshot(
+        WorkspaceSnapshot(
+          conversations = state.conversations,
+          messagesByConversation = state.messagesByConversation,
+          pendingRequests = state.pendingRequests,
         )
-        workspaceRepo.saveWorkspace(cleanSnapshot)
-        conversationRepo.syncConversationsSnapshot(cleanSnapshot.conversations)
-      }
+      )
+      workspaceRepo.saveWorkspace(cleanSnapshot)
+      conversationRepo.syncConversationsSnapshot(cleanSnapshot.conversations)
     }
   }
 
@@ -600,11 +620,18 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           }
           val localWifiActive = isWifiOrHotspotConnected() ||
             (peers.isNotEmpty() && state.signaling.localLanIp != "127.0.0.1")
-          state.copy(
-            lanDiscoveredPeers = peers,
-            conversations = updatedConversations,
-            signaling = state.signaling.copy(isLocalNetworkConnected = localWifiActive),
-          )
+          if (state.lanDiscoveredPeers == peers &&
+            updatedConversations == state.conversations &&
+            state.signaling.isLocalNetworkConnected == localWifiActive
+          ) {
+            state
+          } else {
+            state.copy(
+              lanDiscoveredPeers = peers,
+              conversations = updatedConversations,
+              signaling = state.signaling.copy(isLocalNetworkConnected = localWifiActive),
+            )
+          }
         }
         if (_uiState.value.isUnlocked && peers.isNotEmpty()) {
           handleAutoLanPeerDiscovery(peers)
@@ -617,12 +644,19 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           val updatedRelays = state.signaling.relayNodes.map { node ->
             node.copy(isConnected = statusMap[node.url] == true)
           }
-          state.copy(
-            signaling = state.signaling.copy(
-              relayNodes = updatedRelays,
-              connectedRelayCount = updatedRelays.count { it.isConnected },
+          val connectedCount = updatedRelays.count { it.isConnected }
+          if (state.signaling.relayNodes == updatedRelays &&
+            state.signaling.connectedRelayCount == connectedCount
+          ) {
+            state
+          } else {
+            state.copy(
+              signaling = state.signaling.copy(
+                relayNodes = updatedRelays,
+                connectedRelayCount = connectedCount,
+              )
             )
-          )
+          }
         }
         updateListenerDiagnostics()
         if (_uiState.value.isUnlocked && statusMap.values.any { it }) {
@@ -690,40 +724,42 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     conversationId: String,
   ) {
     val state = _uiState.value
-    if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
-      wsTransport.sendDescription(
-        description = description,
-        peerName = state.displayName,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-        conversationId = conversationId,
-      )
-    }
-    if (localWsServer.hasConnectedClients()) {
-      localWsServer.sendDescription(
-        description = description,
-        peerName = state.displayName,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-        conversationId = conversationId,
-      )
-    }
-    if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
-      val targetPub = meshTargetPublicKeys[targetPeerId] ?: pendingMeshTargetPublicKey
-      when (description.type) {
-        SessionDescription.Type.OFFER -> meshSignaling.sendOffer(
+    val targetPub = meshTargetPublicKeys[targetPeerId] ?: pendingMeshTargetPublicKey
+    engineScope.launch(Dispatchers.IO) {
+      if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
+        wsTransport.sendDescription(
+          description = description,
+          peerName = state.displayName,
+          fromPeerId = state.myPeerId,
           targetPeerId = targetPeerId,
-          targetPublicKey = targetPub,
-          sdp = description.description,
           conversationId = conversationId,
         )
-        SessionDescription.Type.ANSWER -> meshSignaling.sendAnswer(
+      }
+      if (localWsServer.hasConnectedClients()) {
+        localWsServer.sendDescription(
+          description = description,
+          peerName = state.displayName,
+          fromPeerId = state.myPeerId,
           targetPeerId = targetPeerId,
-          targetPublicKey = targetPub,
-          sdp = description.description,
           conversationId = conversationId,
         )
-        else -> Unit
+      }
+      if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
+        when (description.type) {
+          SessionDescription.Type.OFFER -> meshSignaling.sendOffer(
+            targetPeerId = targetPeerId,
+            targetPublicKey = targetPub,
+            sdp = description.description,
+            conversationId = conversationId,
+          )
+          SessionDescription.Type.ANSWER -> meshSignaling.sendAnswer(
+            targetPeerId = targetPeerId,
+            targetPublicKey = targetPub,
+            sdp = description.description,
+            conversationId = conversationId,
+          )
+          else -> Unit
+        }
       }
     }
   }
@@ -792,27 +828,33 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             } else {
               pendingMeshTargetPeerId
             }
-            if (wsTransport.isConnected || _uiState.value.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
-              wsTransport.sendIceCandidate(
-                candidate = event.candidate,
-                fromPeerId = _uiState.value.myPeerId,
-                targetPeerId = resolvedTargetPeerId,
-              )
-            }
-            if (localWsServer.hasConnectedClients()) {
-              localWsServer.sendIceCandidate(
-                candidate = event.candidate,
-                fromPeerId = _uiState.value.myPeerId,
-                targetPeerId = resolvedTargetPeerId,
-              )
-            }
-            if (resolvedTargetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
-              val targetPub = meshTargetPublicKeys[resolvedTargetPeerId] ?: pendingMeshTargetPublicKey
-              meshSignaling.sendIceCandidate(
-                targetPeerId = resolvedTargetPeerId,
-                targetPublicKey = targetPub,
-                candidate = event.candidate,
-              )
+            val myIdSnapshot = _uiState.value.myPeerId
+            val isWsActiveSnapshot = wsTransport.isConnected ||
+              _uiState.value.signaling.isWsConnected ||
+              !wsTransport.currentEndpoint().isNullOrBlank()
+            val targetPub = meshTargetPublicKeys[resolvedTargetPeerId] ?: pendingMeshTargetPublicKey
+            engineScope.launch(Dispatchers.IO) {
+              if (isWsActiveSnapshot) {
+                wsTransport.sendIceCandidate(
+                  candidate = event.candidate,
+                  fromPeerId = myIdSnapshot,
+                  targetPeerId = resolvedTargetPeerId,
+                )
+              }
+              if (localWsServer.hasConnectedClients()) {
+                localWsServer.sendIceCandidate(
+                  candidate = event.candidate,
+                  fromPeerId = myIdSnapshot,
+                  targetPeerId = resolvedTargetPeerId,
+                )
+              }
+              if (resolvedTargetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
+                meshSignaling.sendIceCandidate(
+                  targetPeerId = resolvedTargetPeerId,
+                  targetPublicKey = targetPub,
+                  candidate = event.candidate,
+                )
+              }
             }
           }
 
@@ -852,6 +894,16 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
               incomingConnectTimeoutJob?.cancel()
               incomingConnectTimeoutJob = null
             }
+            val reconnectingHint = if (
+              _uiState.value.callState.lifecycleState == CallLifecycleState.CONNECTED &&
+              (event.state == PeerConnection.IceConnectionState.DISCONNECTED ||
+                event.state == PeerConnection.IceConnectionState.FAILED ||
+                event.state == PeerConnection.IceConnectionState.CHECKING)
+            ) {
+              stringsFor(_uiState.value.appLanguage).extra.netQualityReconnecting
+            } else {
+              ""
+            }
             _uiState.update { state ->
               val updatedParticipants = state.callState.participants.map { p ->
                 if (p.peerId.equals(event.peerKey, ignoreCase = true) ||
@@ -860,9 +912,19 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
                   p.copy(connectionStatus = newStatus)
                 } else p
               }
+              val nextCallStatusText = when {
+                state.callState.lifecycleState != CallLifecycleState.CONNECTED -> state.callState.statusText
+                event.state == PeerConnection.IceConnectionState.CONNECTED ||
+                  event.state == PeerConnection.IceConnectionState.COMPLETED -> ""
+                reconnectingHint.isNotBlank() -> reconnectingHint
+                else -> state.callState.statusText
+              }
               state.copy(
                 connectionStatus = newStatus,
-                callState = state.callState.copy(participants = updatedParticipants),
+                callState = state.callState.copy(
+                  statusText = nextCallStatusText,
+                  participants = updatedParticipants,
+                ),
               )
             }
             if (isConnectedStatus(newStatus)) {
@@ -975,8 +1037,14 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             if (!alreadyHasMessage) {
               val preview = when {
                 event.isVoiceNote -> if (isEnglish()) "Voice message (${event.durationSeconds}s)" else "رسالة صوتية (${event.durationSeconds} ث)"
-                event.isViewOnce -> if (isEnglish()) "Photo (View once)" else "صورة (عرض لمرة واحدة)"
-                else -> if (isEnglish()) "Attachment: ${event.fileName}" else "مرفق: ${event.fileName}"
+                event.isViewOnce -> if (isEnglish()) "View-once photo" else "صورة للعرض لمرة واحدة"
+                else -> formatAttachmentKindLabel(
+                  fileName = event.fileName,
+                  mimeType = event.mimeType,
+                  isVoiceNote = false,
+                  isViewOnce = false,
+                  isArabic = !isEnglish(),
+                )
               }
               val msg = ChatMessage(
                 id = event.messageId,
@@ -1090,8 +1158,14 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             } else {
               val preview = when {
                 event.isVoiceNote -> if (isEnglish()) "Voice message (${event.durationSeconds}s)" else "رسالة صوتية (${event.durationSeconds} ث)"
-                event.isViewOnce -> if (isEnglish()) "Photo (View once)" else "صورة (عرض لمرة واحدة)"
-                else -> if (isEnglish()) "Attachment: ${event.fileName}" else "مرفق: ${event.fileName}"
+                event.isViewOnce -> if (isEnglish()) "View-once photo" else "صورة للعرض لمرة واحدة"
+                else -> formatAttachmentKindLabel(
+                  fileName = event.fileName,
+                  mimeType = event.mimeType,
+                  isVoiceNote = false,
+                  isViewOnce = false,
+                  isArabic = !isEnglish(),
+                )
               }
               val msg = ChatMessage(
                 id = event.messageId,
@@ -1372,6 +1446,56 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
 
           is WebRtcEvent.RemotePeerLeftGroupCall -> {
             handleRemotePeerLeftGroupCall(event.peerKey)
+          }
+
+          is WebRtcEvent.NetworkQualityUpdated -> {
+            val nowMs = System.currentTimeMillis()
+            val curNet = _uiState.value.callState.networkQuality
+            val criticalChange = curNet.localLevel != event.level ||
+              curNet.activeWidth != event.width ||
+              curNet.activeHeight != event.height ||
+              curNet.activeFps != event.fps
+            if (criticalChange || nowMs - lastNetworkQualityUiUpdateMs >= UI_EVENT_THROTTLE_MS) {
+              lastNetworkQualityUiUpdateMs = nowMs
+              _uiState.update { state ->
+                val currentNet = state.callState.networkQuality
+                val updatedNet = currentNet.copy(
+                  localLevel = event.level,
+                  rttMs = if (event.rttMs > 0) event.rttMs else currentNet.rttMs,
+                  packetLossPercent = event.packetLossPercent,
+                  activeWidth = event.width,
+                  activeHeight = event.height,
+                  activeFps = event.fps,
+                  isAudioPrioritized = event.audioPrioritized,
+                  isAutoDowngraded = event.autoDowngraded,
+                )
+                if (updatedNet == currentNet) {
+                  state
+                } else {
+                  state.copy(callState = state.callState.copy(networkQuality = updatedNet))
+                }
+              }
+            }
+          }
+
+          is WebRtcEvent.RemoteNetworkQualityReceived -> {
+            val nowMs = System.currentTimeMillis()
+            val curRemote = _uiState.value.callState.networkQuality.remoteLevel
+            if (curRemote != event.level || nowMs - lastRemoteNetQualityUiUpdateMs >= UI_EVENT_THROTTLE_MS) {
+              lastRemoteNetQualityUiUpdateMs = nowMs
+              _uiState.update { state ->
+                val currentNet = state.callState.networkQuality
+                val updatedNet = currentNet.copy(
+                  remoteLevel = event.level,
+                  rttMs = if (currentNet.rttMs <= 0 && event.rttMs > 0) event.rttMs else currentNet.rttMs,
+                )
+                if (updatedNet == currentNet) {
+                  state
+                } else {
+                  state.copy(callState = state.callState.copy(networkQuality = updatedNet))
+                }
+              }
+            }
           }
 
           is WebRtcEvent.MediaWarning -> {
@@ -2162,7 +2286,11 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   }
 
   fun lockRoom() {
-    persistWorkspaceAsync()
+    persistDebounceJob?.cancel()
+    persistDebounceJob = null
+    engineScope.launch(Dispatchers.IO) {
+      persistWorkspaceImmediate()
+    }
     endCall()
     notificationAdapter.stopAllAlerts()
     NativeBackgroundBridge.stopKeepAlive(appContext)
@@ -2649,13 +2777,35 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   }
 
   fun clearActiveConversationSelection() {
-    _uiState.update {
-      it.copy(
+    val closingConvId = _uiState.value.activeConversationId
+    localTypingIdleJob?.cancel()
+    localTypingIdleJob = null
+    if (!closingConvId.isNullOrBlank()) {
+      val prefix = "$closingConvId|"
+      remoteTypingExpiryJobs.keys
+        .filter { it.startsWith(prefix) }
+        .forEach { key -> remoteTypingExpiryJobs.remove(key)?.cancel() }
+    }
+    voicePlayer.stop()
+    if (activeFileTransferJobs.isEmpty()) {
+      pendingAttachmentBytesCache.clear()
+    }
+    _uiState.update { state ->
+      val updatedTyping = if (!closingConvId.isNullOrBlank()) {
+        state.typingPeersByConversation - closingConvId
+      } else {
+        state.typingPeersByConversation
+      }
+      state.copy(
         activeConversationId = null,
         showDetailsDrawer = false,
         unreadAnchorMessageId = null,
+        replyingToMessage = null,
+        playingAttachmentId = null,
+        typingPeersByConversation = updatedTyping,
       )
     }
+    persistWorkspaceAsync()
   }
 
   fun addPeerOrStartDirectChat(rawInput: String, customName: String = "", onResult: (String?) -> Unit) {
@@ -3823,9 +3973,15 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     val att = latest.attachment
     return when {
       att != null && att.isViewOnce && att.isOpened -> if (isEnglish()) "Opened" else "تم فتح الصورة"
-      att != null && att.isViewOnce -> if (isEnglish()) "Photo (View once)" else "صورة (عرض لمرة واحدة)"
+      att != null && att.isViewOnce -> if (isEnglish()) "View-once photo" else "صورة للعرض لمرة واحدة"
       att != null && att.isVoiceNote -> if (isEnglish()) "Voice message (${att.durationSeconds}s)" else "رسالة صوتية (${att.durationSeconds} ث)"
-      att != null -> if (isEnglish()) "Attachment: ${att.fileName}" else "مرفق: ${att.fileName}"
+      att != null -> formatAttachmentKindLabel(
+        fileName = att.fileName,
+        mimeType = att.mimeType,
+        isVoiceNote = false,
+        isViewOnce = false,
+        isArabic = !isEnglish(),
+      )
       else -> latest.text
     }
   }
@@ -4213,35 +4369,37 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       isRead = isRead,
       targetPeerKey = specificSlotKey,
     )
-    if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
-      wsTransport.sendMessageAck(
-        conversationId = conversationId,
-        messageId = messageId,
-        isRead = isRead,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-      )
-    }
-    if (localWsServer.hasConnectedClients()) {
-      localWsServer.sendMessageAck(
-        conversationId = conversationId,
-        messageId = messageId,
-        isRead = isRead,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-      )
-    }
-    if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
-      val pubKey = meshTargetPublicKeys[targetPeerId]
-        ?: state.contacts.firstOrNull { it.peerId.equals(targetPeerId, ignoreCase = true) }?.publicKeyBase64
-        ?: ""
-      meshSignaling.sendMessageAck(
-        targetPeerId = targetPeerId,
-        targetPublicKey = pubKey,
-        conversationId = conversationId,
-        messageId = messageId,
-        isRead = isRead,
-      )
+    val pubKey = meshTargetPublicKeys[targetPeerId]
+      ?: state.contacts.firstOrNull { it.peerId.equals(targetPeerId, ignoreCase = true) }?.publicKeyBase64
+      ?: ""
+    engineScope.launch(Dispatchers.IO) {
+      if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
+        wsTransport.sendMessageAck(
+          conversationId = conversationId,
+          messageId = messageId,
+          isRead = isRead,
+          fromPeerId = state.myPeerId,
+          targetPeerId = targetPeerId,
+        )
+      }
+      if (localWsServer.hasConnectedClients()) {
+        localWsServer.sendMessageAck(
+          conversationId = conversationId,
+          messageId = messageId,
+          isRead = isRead,
+          fromPeerId = state.myPeerId,
+          targetPeerId = targetPeerId,
+        )
+      }
+      if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
+        meshSignaling.sendMessageAck(
+          targetPeerId = targetPeerId,
+          targetPublicKey = pubKey,
+          conversationId = conversationId,
+          messageId = messageId,
+          isRead = isRead,
+        )
+      }
     }
   }
 
@@ -4286,39 +4444,44 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       }
     }.distinct()
 
-    if (wsTransport.isConnected) {
-      if (conv?.type == ConversationType.SWARM_GROUP && targetPeers.size > 1) {
-        targetPeers.forEach { peerId ->
-          wsTransport.sendReaction(convId, messageId, emoji, myId, action = actionStr, eventId = eventId, targetPeerId = peerId)
-        }
-      } else {
-        wsTransport.sendReaction(convId, messageId, emoji, myId, action = actionStr, eventId = eventId, targetPeerId = targetPeers.firstOrNull().orEmpty())
-      }
+    val pubKeysSnapshot = targetPeers.associateWith { peerId ->
+      meshTargetPublicKeys[peerId]
+        ?: state.contacts.firstOrNull { it.peerId.equals(peerId, ignoreCase = true) }?.publicKeyBase64
+        ?: ""
     }
-    if (localWsServer.hasConnectedClients()) {
-      if (conv?.type == ConversationType.SWARM_GROUP && targetPeers.size > 1) {
-        targetPeers.forEach { peerId ->
-          localWsServer.sendReaction(convId, messageId, emoji, myId, action = actionStr, eventId = eventId, targetPeerId = peerId)
+
+    engineScope.launch(Dispatchers.IO) {
+      if (wsTransport.isConnected) {
+        if (conv?.type == ConversationType.SWARM_GROUP && targetPeers.size > 1) {
+          targetPeers.forEach { peerId ->
+            wsTransport.sendReaction(convId, messageId, emoji, myId, action = actionStr, eventId = eventId, targetPeerId = peerId)
+          }
+        } else {
+          wsTransport.sendReaction(convId, messageId, emoji, myId, action = actionStr, eventId = eventId, targetPeerId = targetPeers.firstOrNull().orEmpty())
         }
-      } else {
-        localWsServer.sendReaction(convId, messageId, emoji, myId, action = actionStr, eventId = eventId, targetPeerId = targetPeers.firstOrNull().orEmpty())
       }
-    }
-    if (meshSignaling.hasAnyConnectedRelay() && targetPeers.isNotEmpty()) {
-      targetPeers.forEach { peerId ->
-        val pubKey = meshTargetPublicKeys[peerId]
-          ?: state.contacts.firstOrNull { it.peerId.equals(peerId, ignoreCase = true) }?.publicKeyBase64
-          ?: ""
-        meshSignaling.sendReaction(
-          targetPeerId = peerId,
-          targetPublicKey = pubKey,
-          conversationId = convId,
-          messageId = messageId,
-          emoji = emoji,
-          reactorId = myId,
-          action = actionStr,
-          eventId = eventId,
-        )
+      if (localWsServer.hasConnectedClients()) {
+        if (conv?.type == ConversationType.SWARM_GROUP && targetPeers.size > 1) {
+          targetPeers.forEach { peerId ->
+            localWsServer.sendReaction(convId, messageId, emoji, myId, action = actionStr, eventId = eventId, targetPeerId = peerId)
+          }
+        } else {
+          localWsServer.sendReaction(convId, messageId, emoji, myId, action = actionStr, eventId = eventId, targetPeerId = targetPeers.firstOrNull().orEmpty())
+        }
+      }
+      if (meshSignaling.hasAnyConnectedRelay() && targetPeers.isNotEmpty()) {
+        targetPeers.forEach { peerId ->
+          meshSignaling.sendReaction(
+            targetPeerId = peerId,
+            targetPublicKey = pubKeysSnapshot[peerId].orEmpty(),
+            conversationId = convId,
+            messageId = messageId,
+            emoji = emoji,
+            reactorId = myId,
+            action = actionStr,
+            eventId = eventId,
+          )
+        }
       }
     }
   }
@@ -4452,9 +4615,30 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
       return false
     }
-    val completed = withTimeoutOrNull(FILE_SEND_TIMEOUT_MS) {
-      if (!isVoiceNote) {
-        val metaSent = webRtcEngine.sendFileMetadataOffer(
+    return fileTransferSemaphore.withPermit {
+      if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
+        return@withPermit false
+      }
+      val completed = withTimeoutOrNull(FILE_SEND_TIMEOUT_MS) {
+        if (!isVoiceNote) {
+          val metaSent = webRtcEngine.sendFileMetadataOffer(
+            messageId = messageId,
+            conversationId = conversationId,
+            senderId = senderId,
+            senderName = senderName,
+            fileId = fileId,
+            fileName = fileName,
+            mimeType = mimeType,
+            sizeBytes = sizeBytes,
+            isVoiceNote = false,
+            durationSeconds = durationSeconds,
+            timestampMillis = timestampMillis,
+            targetPeerKey = targetPeerKey,
+            isViewOnce = isViewOnce,
+          )
+          if (!metaSent) return@withTimeoutOrNull false
+        }
+        webRtcEngine.sendFileOverDataChannel(
           messageId = messageId,
           conversationId = conversationId,
           senderId = senderId,
@@ -4463,33 +4647,17 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           fileName = fileName,
           mimeType = mimeType,
           sizeBytes = sizeBytes,
-          isVoiceNote = false,
+          localPathOrUri = localPathOrUri,
+          isVoiceNote = isVoiceNote,
           durationSeconds = durationSeconds,
           timestampMillis = timestampMillis,
           targetPeerKey = targetPeerKey,
           isViewOnce = isViewOnce,
+          timeoutMs = FILE_SEND_TIMEOUT_MS,
         )
-        if (!metaSent) return@withTimeoutOrNull false
       }
-      webRtcEngine.sendFileOverDataChannel(
-        messageId = messageId,
-        conversationId = conversationId,
-        senderId = senderId,
-        senderName = senderName,
-        fileId = fileId,
-        fileName = fileName,
-        mimeType = mimeType,
-        sizeBytes = sizeBytes,
-        localPathOrUri = localPathOrUri,
-        isVoiceNote = isVoiceNote,
-        durationSeconds = durationSeconds,
-        timestampMillis = timestampMillis,
-        targetPeerKey = targetPeerKey,
-        isViewOnce = isViewOnce,
-        timeoutMs = FILE_SEND_TIMEOUT_MS,
-      )
+      completed == true
     }
-    return completed == true
   }
 
   fun sendFileAttachment(uri: Uri, isViewOnce: Boolean = false) {
@@ -4559,9 +4727,15 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         convId,
         msg,
         previewOverride = if (effectiveViewOnce) {
-          if (isEnglish()) "Photo (View once)" else "صورة (عرض لمرة واحدة)"
+          if (isEnglish()) "View-once photo" else "صورة للعرض لمرة واحدة"
         } else {
-          if (isEnglish()) "Attachment: ${info.fileName}" else "مرفق: ${info.fileName}"
+          formatAttachmentKindLabel(
+            fileName = info.fileName,
+            mimeType = info.mimeType,
+            isVoiceNote = false,
+            isViewOnce = false,
+            isArabic = !isEnglish(),
+          )
         },
       )
       pendingMessageRepo.enqueuePending(
@@ -5773,43 +5947,47 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         wsTransport.connect("ws://$ip:${lanPeer.lanWsPort}")
       }
     }
-    if (wsTransport.isConnected || _uiState.value.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
-      wsTransport.sendCallControl(
-        type = "call_invite",
-        callId = callId,
-        peerName = callerName,
-        fromPeerId = callerId,
-        targetPeerId = cleanTarget,
-        conversationId = conversationId,
-        groupTitle = groupTitle,
-        isVideoCall = isVideoCall,
-        participants = participants,
-      )
-    }
-    if (localWsServer.hasConnectedClients()) {
-      localWsServer.sendCallControl(
-        type = "call_invite",
-        callId = callId,
-        peerName = callerName,
-        fromPeerId = callerId,
-        targetPeerId = cleanTarget,
-        conversationId = conversationId,
-        groupTitle = groupTitle,
-        isVideoCall = isVideoCall,
-        participants = participants,
-      )
-    }
-    if (cleanTarget.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
-      val pubKey = meshTargetPublicKeys[cleanTarget].orEmpty()
-      meshSignaling.sendCallInvite(
-        targetPeerId = cleanTarget,
-        targetPublicKey = pubKey,
-        callId = callId,
-        isVideoCall = isVideoCall,
-        conversationId = conversationId,
-        groupTitle = groupTitle,
-        participants = participants,
-      )
+    val stateSnapshot = _uiState.value
+    val wsEndpointActive = wsTransport.isConnected || stateSnapshot.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()
+    val pubKey = meshTargetPublicKeys[cleanTarget].orEmpty()
+    engineScope.launch(Dispatchers.IO) {
+      if (wsEndpointActive) {
+        wsTransport.sendCallControl(
+          type = "call_invite",
+          callId = callId,
+          peerName = callerName,
+          fromPeerId = callerId,
+          targetPeerId = cleanTarget,
+          conversationId = conversationId,
+          groupTitle = groupTitle,
+          isVideoCall = isVideoCall,
+          participants = participants,
+        )
+      }
+      if (localWsServer.hasConnectedClients()) {
+        localWsServer.sendCallControl(
+          type = "call_invite",
+          callId = callId,
+          peerName = callerName,
+          fromPeerId = callerId,
+          targetPeerId = cleanTarget,
+          conversationId = conversationId,
+          groupTitle = groupTitle,
+          isVideoCall = isVideoCall,
+          participants = participants,
+        )
+      }
+      if (cleanTarget.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
+        meshSignaling.sendCallInvite(
+          targetPeerId = cleanTarget,
+          targetPublicKey = pubKey,
+          callId = callId,
+          isVideoCall = isVideoCall,
+          conversationId = conversationId,
+          groupTitle = groupTitle,
+          participants = participants,
+        )
+      }
     }
   }
 
@@ -5827,36 +6005,39 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       isVideoCall = isVideoCall,
       targetPeerKey = specificSlotKey,
     )
-    if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
-      wsTransport.sendCallControl(
-        type = "call_accept",
-        callId = callId,
-        peerName = state.displayName,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-        conversationId = conversationId,
-        isVideoCall = isVideoCall,
-      )
-    }
-    if (localWsServer.hasConnectedClients()) {
-      localWsServer.sendCallControl(
-        type = "call_accept",
-        callId = callId,
-        peerName = state.displayName,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-        conversationId = conversationId,
-        isVideoCall = isVideoCall,
-      )
-    }
-    if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
-      meshSignaling.sendCallAccept(
-        targetPeerId = targetPeerId,
-        targetPublicKey = meshTargetPublicKeys[targetPeerId].orEmpty(),
-        callId = callId,
-        isVideoCall = isVideoCall,
-        conversationId = conversationId,
-      )
+    val pubKey = meshTargetPublicKeys[targetPeerId].orEmpty()
+    engineScope.launch(Dispatchers.IO) {
+      if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
+        wsTransport.sendCallControl(
+          type = "call_accept",
+          callId = callId,
+          peerName = state.displayName,
+          fromPeerId = state.myPeerId,
+          targetPeerId = targetPeerId,
+          conversationId = conversationId,
+          isVideoCall = isVideoCall,
+        )
+      }
+      if (localWsServer.hasConnectedClients()) {
+        localWsServer.sendCallControl(
+          type = "call_accept",
+          callId = callId,
+          peerName = state.displayName,
+          fromPeerId = state.myPeerId,
+          targetPeerId = targetPeerId,
+          conversationId = conversationId,
+          isVideoCall = isVideoCall,
+        )
+      }
+      if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
+        meshSignaling.sendCallAccept(
+          targetPeerId = targetPeerId,
+          targetPublicKey = pubKey,
+          callId = callId,
+          isVideoCall = isVideoCall,
+          conversationId = conversationId,
+        )
+      }
     }
   }
 
@@ -5874,36 +6055,39 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       reason = reason,
       targetPeerKey = specificSlotKey,
     )
-    if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
-      wsTransport.sendCallControl(
-        type = "call_decline",
-        callId = callId,
-        peerName = state.displayName,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-        conversationId = conversationId,
-        reason = reason,
-      )
-    }
-    if (localWsServer.hasConnectedClients()) {
-      localWsServer.sendCallControl(
-        type = "call_decline",
-        callId = callId,
-        peerName = state.displayName,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-        conversationId = conversationId,
-        reason = reason,
-      )
-    }
-    if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
-      meshSignaling.sendCallDeclined(
-        targetPeerId = targetPeerId,
-        targetPublicKey = meshTargetPublicKeys[targetPeerId].orEmpty(),
-        callId = callId,
-        reason = reason,
-        conversationId = conversationId,
-      )
+    val pubKey = meshTargetPublicKeys[targetPeerId].orEmpty()
+    engineScope.launch(Dispatchers.IO) {
+      if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
+        wsTransport.sendCallControl(
+          type = "call_decline",
+          callId = callId,
+          peerName = state.displayName,
+          fromPeerId = state.myPeerId,
+          targetPeerId = targetPeerId,
+          conversationId = conversationId,
+          reason = reason,
+        )
+      }
+      if (localWsServer.hasConnectedClients()) {
+        localWsServer.sendCallControl(
+          type = "call_decline",
+          callId = callId,
+          peerName = state.displayName,
+          fromPeerId = state.myPeerId,
+          targetPeerId = targetPeerId,
+          conversationId = conversationId,
+          reason = reason,
+        )
+      }
+      if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
+        meshSignaling.sendCallDeclined(
+          targetPeerId = targetPeerId,
+          targetPublicKey = pubKey,
+          callId = callId,
+          reason = reason,
+          conversationId = conversationId,
+        )
+      }
     }
   }
 
@@ -5921,36 +6105,39 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       reason = reason,
       targetPeerKey = specificSlotKey,
     )
-    if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
-      wsTransport.sendCallControl(
-        type = "call_cancel",
-        callId = callId,
-        peerName = state.displayName,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-        conversationId = conversationId,
-        reason = reason,
-      )
-    }
-    if (localWsServer.hasConnectedClients()) {
-      localWsServer.sendCallControl(
-        type = "call_cancel",
-        callId = callId,
-        peerName = state.displayName,
-        fromPeerId = state.myPeerId,
-        targetPeerId = targetPeerId,
-        conversationId = conversationId,
-        reason = reason,
-      )
-    }
-    if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
-      meshSignaling.sendCallCancelled(
-        targetPeerId = targetPeerId,
-        targetPublicKey = meshTargetPublicKeys[targetPeerId].orEmpty(),
-        callId = callId,
-        reason = reason,
-        conversationId = conversationId,
-      )
+    val pubKey = meshTargetPublicKeys[targetPeerId].orEmpty()
+    engineScope.launch(Dispatchers.IO) {
+      if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
+        wsTransport.sendCallControl(
+          type = "call_cancel",
+          callId = callId,
+          peerName = state.displayName,
+          fromPeerId = state.myPeerId,
+          targetPeerId = targetPeerId,
+          conversationId = conversationId,
+          reason = reason,
+        )
+      }
+      if (localWsServer.hasConnectedClients()) {
+        localWsServer.sendCallControl(
+          type = "call_cancel",
+          callId = callId,
+          peerName = state.displayName,
+          fromPeerId = state.myPeerId,
+          targetPeerId = targetPeerId,
+          conversationId = conversationId,
+          reason = reason,
+        )
+      }
+      if (targetPeerId.isNotBlank() && meshSignaling.hasAnyConnectedRelay()) {
+        meshSignaling.sendCallCancelled(
+          targetPeerId = targetPeerId,
+          targetPublicKey = pubKey,
+          callId = callId,
+          reason = reason,
+          conversationId = conversationId,
+        )
+      }
     }
   }
 
@@ -5986,6 +6173,10 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       return
     }
 
+    val pubKeysSnapshot = targets.associateWith { targetId ->
+      meshTargetPublicKeys[targetId]
+        ?: state.contacts.firstOrNull { it.peerId.equals(targetId, ignoreCase = true) }?.publicKeyBase64.orEmpty()
+    }
     targets.forEach { targetId ->
       if (webRtcEngine.isPeerDataChannelOpen(targetId)) {
         webRtcEngine.sendCallRoster(
@@ -5999,44 +6190,46 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           targetPeerKey = targetId,
         )
       }
-      if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
-        wsTransport.sendCallControl(
-          type = "call_roster",
-          callId = callId,
-          peerName = state.displayName,
-          fromPeerId = myId,
-          targetPeerId = targetId,
-          conversationId = conversationId,
-          groupTitle = groupTitle,
-          isVideoCall = isVideoCall,
-          participants = participants,
-        )
-      }
-      if (localWsServer.hasConnectedClients()) {
-        localWsServer.sendCallControl(
-          type = "call_roster",
-          callId = callId,
-          peerName = state.displayName,
-          fromPeerId = myId,
-          targetPeerId = targetId,
-          conversationId = conversationId,
-          groupTitle = groupTitle,
-          isVideoCall = isVideoCall,
-          participants = participants,
-        )
-      }
-      if (meshSignaling.hasAnyConnectedRelay()) {
-        val pubKey = meshTargetPublicKeys[targetId]
-          ?: state.contacts.firstOrNull { it.peerId.equals(targetId, ignoreCase = true) }?.publicKeyBase64.orEmpty()
-        meshSignaling.sendCallRoster(
-          targetPeerId = targetId,
-          targetPublicKey = pubKey,
-          callId = callId,
-          conversationId = conversationId,
-          groupTitle = groupTitle,
-          isVideoCall = isVideoCall,
-          participants = participants,
-        )
+    }
+    engineScope.launch(Dispatchers.IO) {
+      targets.forEach { targetId ->
+        if (wsTransport.isConnected || state.signaling.isWsConnected || !wsTransport.currentEndpoint().isNullOrBlank()) {
+          wsTransport.sendCallControl(
+            type = "call_roster",
+            callId = callId,
+            peerName = state.displayName,
+            fromPeerId = myId,
+            targetPeerId = targetId,
+            conversationId = conversationId,
+            groupTitle = groupTitle,
+            isVideoCall = isVideoCall,
+            participants = participants,
+          )
+        }
+        if (localWsServer.hasConnectedClients()) {
+          localWsServer.sendCallControl(
+            type = "call_roster",
+            callId = callId,
+            peerName = state.displayName,
+            fromPeerId = myId,
+            targetPeerId = targetId,
+            conversationId = conversationId,
+            groupTitle = groupTitle,
+            isVideoCall = isVideoCall,
+            participants = participants,
+          )
+        }
+        if (meshSignaling.hasAnyConnectedRelay()) {
+          meshSignaling.sendCallRoster(
+            targetPeerId = targetId,
+            targetPublicKey = pubKeysSnapshot[targetId].orEmpty(),
+            callId = callId,
+            conversationId = conversationId,
+            groupTitle = groupTitle,
+            isVideoCall = isVideoCall,
+            participants = participants,
+          )
+        }
       }
     }
   }
@@ -7139,11 +7332,16 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   }
 
   fun setVideoQuality(quality: VideoQuality) {
+    val mappedMode = when (quality) {
+      VideoQuality.AUTO -> VideoQualityMode.AUTO
+      VideoQuality.HIGH_360P -> VideoQualityMode.P360
+      VideoQuality.HIGH_480P -> VideoQualityMode.P480
+    }
     _uiState.update { state ->
       state.copy(
         currentVideoQuality = quality,
         callState = state.callState.copy(
-          videoQualityMode = if (quality == VideoQuality.AUTO) VideoQualityMode.AUTO else VideoQualityMode.P360
+          videoQualityMode = mappedMode,
         ),
       )
     }
@@ -8316,7 +8514,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           knownContact.lanWsPort != lanPeer.lanWsPort ||
           knownContact.presence != PresenceStatus.ONLINE)
       ) {
-        engineScope.launch {
+        engineScope.launch(Dispatchers.IO) {
           decentralizedRepo.upsertContact(
             knownContact.copy(
               lastKnownLanIp = lanPeer.lastKnownLanIp,
@@ -8521,6 +8719,9 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     engineScope.launch {
       if (!_uiState.value.isUnlocked) return@launch
       ensureStartedInBackground()
+      if (_uiState.value.callState.isInCall || webRtcEngine.isCallActive) {
+        webRtcEngine.triggerIceRestartForActiveCalls()
+      }
       if (pendingMessageRepo.getPendingTextMessages().isNotEmpty()) {
         delay(1200L)
         if (_uiState.value.isUnlocked) {
@@ -8777,6 +8978,21 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     statusBannerDismissJob = null
     localTypingIdleJob?.cancel()
     localTypingIdleJob = null
+    persistDebounceJob?.cancel()
+    persistDebounceJob = null
+    remoteTypingExpiryJobs.values.forEach { it.cancel() }
+    remoteTypingExpiryJobs.clear()
+    val nowMs = System.currentTimeMillis()
+    processedReactionEvents.entries.removeIf { nowMs - it.value > 5 * 60_000L }
+    if (processedReactionEvents.size > 300) {
+      processedReactionEvents.clear()
+    }
+    if (activeFileTransferJobs.isEmpty()) {
+      pendingAttachmentBytesCache.clear()
+    }
+    engineScope.launch(Dispatchers.IO) {
+      runCatching { persistWorkspaceImmediate() }
+    }
     if (_uiState.value.voiceRecording.isRecording) {
       cancelVoiceRecording()
     }

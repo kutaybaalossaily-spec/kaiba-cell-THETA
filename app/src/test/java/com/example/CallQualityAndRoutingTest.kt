@@ -9,6 +9,9 @@ import com.example.model.MirsalUiState
 import com.example.model.NotificationSettingsState
 import com.example.model.VideoQuality
 import com.example.model.VideoQualityMode
+import com.example.ui.theme.formatAttachmentCardTitle
+import com.example.ui.theme.formatAttachmentSize
+import com.example.ui.theme.formatCleanConversationPreview
 import com.example.ui.theme.stringsFor
 import com.example.webrtc.WebRtcEvent
 import org.junit.Assert.assertEquals
@@ -29,10 +32,14 @@ class CallQualityAndRoutingTest {
 
     val ar = stringsFor(AppLanguage.ARABIC)
     val en = stringsFor(AppLanguage.ENGLISH)
-    assertEquals("تلقائي", ar.extra.videoQualityAutoChip)
+    assertEquals("240p (تلقائي)", ar.extra.videoQualityAutoChip)
     assertEquals("360p", ar.extra.videoQuality360Chip)
-    assertEquals("Auto", en.extra.videoQualityAutoChip)
+    assertEquals("480p", ar.extra.videoQuality480Chip)
+    assertTrue(ar.extra.netQualityReconnecting.isNotBlank())
+    assertEquals("240p (Auto)", en.extra.videoQualityAutoChip)
     assertEquals("360p", en.extra.videoQuality360Chip)
+    assertEquals("480p", en.extra.videoQuality480Chip)
+    assertTrue(en.extra.netQualityReconnecting.isNotBlank())
   }
 
   @Test
@@ -46,23 +53,23 @@ class CallQualityAndRoutingTest {
     val uiState = MirsalUiState()
     assertEquals(VideoQuality.AUTO, uiState.currentVideoQuality)
 
-    assertEquals("تلقائي", VideoQuality.AUTO.arabicLabel)
-    assertEquals(640, VideoQuality.AUTO.width)
-    assertEquals(480, VideoQuality.AUTO.height)
-    assertEquals(30, VideoQuality.AUTO.fps)
-    assertEquals(0, VideoQuality.AUTO.maxBitrate)
+    assertEquals("240p (تلقائي)", VideoQuality.AUTO.arabicLabel)
+    assertEquals(426, VideoQuality.AUTO.width)
+    assertEquals(240, VideoQuality.AUTO.height)
+    assertEquals(18, VideoQuality.AUTO.fps)
+    assertEquals(260_000, VideoQuality.AUTO.maxBitrate)
 
     assertEquals("360p", VideoQuality.HIGH_360P.arabicLabel)
     assertEquals(640, VideoQuality.HIGH_360P.width)
     assertEquals(360, VideoQuality.HIGH_360P.height)
-    assertEquals(24, VideoQuality.HIGH_360P.fps)
-    assertEquals(500000, VideoQuality.HIGH_360P.maxBitrate)
+    assertEquals(22, VideoQuality.HIGH_360P.fps)
+    assertEquals(500_000, VideoQuality.HIGH_360P.maxBitrate)
 
-    assertEquals("240p", VideoQuality.LOW_240P.arabicLabel)
-    assertEquals(426, VideoQuality.LOW_240P.width)
-    assertEquals(240, VideoQuality.LOW_240P.height)
-    assertEquals(15, VideoQuality.LOW_240P.fps)
-    assertEquals(250000, VideoQuality.LOW_240P.maxBitrate)
+    assertEquals("480p", VideoQuality.HIGH_480P.arabicLabel)
+    assertEquals(640, VideoQuality.HIGH_480P.width)
+    assertEquals(480, VideoQuality.HIGH_480P.height)
+    assertEquals(24, VideoQuality.HIGH_480P.fps)
+    assertEquals(900_000, VideoQuality.HIGH_480P.maxBitrate)
   }
 
   @Test
@@ -144,5 +151,23 @@ class CallQualityAndRoutingTest {
       avatarBase64 = syncedEvent.avatarBase64,
     )
     assertEquals("base64payload==", peer.avatarBase64)
+  }
+
+  @Test
+  fun `ui formatting helpers clean raw filenames format MB sizes and use natural arabic composer prompt`() {
+    assertEquals("صورة", formatCleanConversationPreview("مرفق: cam_1796815616139.jpg", isArabic = true))
+    assertEquals("فيديو", formatCleanConversationPreview("Attachment: vid_1796815616139.mp4", isArabic = true))
+    assertEquals("", formatCleanConversationPreview("...", isArabic = true))
+
+    assertEquals("فيديو", formatAttachmentCardTitle("vid_1796815616139.mp4", "video/mp4", isArabic = true))
+    assertEquals("صورة", formatAttachmentCardTitle("cam_1796815616139.jpg", "image/jpeg", isArabic = true))
+    assertEquals("مستند PDF", formatAttachmentCardTitle("doc_1796815616139.pdf", "application/pdf", isArabic = true))
+
+    assertTrue(formatAttachmentSize(14_680_064L, isArabic = true).contains("14.0 MB"))
+    assertEquals("512 كيلوبايت", formatAttachmentSize(512L * 1024L, isArabic = true))
+
+    val ar = stringsFor(AppLanguage.ARABIC)
+    assertEquals("اكتب رسالة إلى أحمد...", ar.messagePlaceholder("أحمد"))
+    assertEquals("أجهزة الشبكة المحلية (3)", ar.lanPeersTitle(3))
   }
 }

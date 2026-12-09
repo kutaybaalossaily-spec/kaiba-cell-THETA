@@ -23,6 +23,7 @@ import com.example.data.DecentralizedRepository
 import com.example.model.CallRosterMember
 import com.example.model.IceServerSettings
 import com.example.model.NetworkPathType
+import com.example.model.NetworkQualityLevel
 import com.example.model.PresenceStatus
 import com.example.model.VideoQuality
 import com.example.model.VideoQualityMode
@@ -35,6 +36,7 @@ import com.example.signaling.safeString
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -52,10 +54,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 import org.json.JSONObject
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -257,6 +262,23 @@ sealed interface WebRtcEvent {
   ) : WebRtcEvent
   data class RemotePeerLeftGroupCall(val peerKey: String) : WebRtcEvent
   data class NetworkPathDetected(val peerKey: String, val pathType: NetworkPathType) : WebRtcEvent
+  data class NetworkQualityUpdated(
+    val peerKey: String,
+    val level: NetworkQualityLevel,
+    val rttMs: Int,
+    val packetLossPercent: Double,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val audioPrioritized: Boolean,
+    val autoDowngraded: Boolean,
+  ) : WebRtcEvent
+  data class RemoteNetworkQualityReceived(
+    val peerKey: String,
+    val level: NetworkQualityLevel,
+    val rttMs: Int,
+    val packetLossPercent: Double,
+  ) : WebRtcEvent
   data class MediaWarning(val arabicMessage: String) : WebRtcEvent
   data class Error(val arabicMessage: String) : WebRtcEvent
 }
@@ -278,6 +300,18 @@ internal class ChunkAssemblyBuffer(
 ) {
   private val chunks = HashMap<Int, ByteArray>()
   private var accumulatedBytes: Long = 0L
+  @Volatile
+  var lastUpdatedMillis: Long = System.currentTimeMillis()
+    private set
+
+  @Synchronized
+  fun currentBufferedBytes(): Long = accumulatedBytes
+
+  @Synchronized
+  fun clear() {
+    chunks.clear()
+    accumulatedBytes = 0L
+  }
 
   @Synchronized
   fun putChunk(index: Int, data: ByteArray): ByteArray? {
@@ -291,6 +325,7 @@ internal class ChunkAssemblyBuffer(
     }
     chunks[index] = data
     accumulatedBytes = nextTotal
+    lastUpdatedMillis = System.currentTimeMillis()
     if (chunks.size < totalChunks) return null
     val out = ByteArrayOutputStream(accumulatedBytes.toInt().coerceAtLeast(0))
     for (i in 0 until totalChunks) {
@@ -315,6 +350,246 @@ internal object InboundPayloadSanitizer {
       .trim()
       .take(120)
     return cleaned.ifBlank { fallback }
+  }
+}
+
+internal object AdaptiveCallQualityPolicy {
+  const val DEFAULT_CAPTURE_WIDTH = 426
+  const val DEFAULT_CAPTURE_HEIGHT = 240
+  const val DEFAULT_CAPTURE_FPS = 18
+  const val WEAK_NETWORK_FPS = 15
+
+  data class TargetCaptureProfile(
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val minBitrateBps: Int,
+    val maxBitrateBps: Int,
+    val scaleResolutionDownBy: Double,
+    val level: NetworkQualityLevel,
+    val audioPrioritized: Boolean,
+    val autoDowngraded: Boolean,
+  )
+
+  fun evaluateNetworkLevel(
+    rttMs: Int,
+    packetLossPercent: Double,
+    bandwidthLimited: Boolean,
+    hasSample: Boolean = true,
+  ): NetworkQualityLevel {
+    if (!hasSample && !bandwidthLimited && rttMs <= 0 && packetLossPercent <= 0.0) {
+      return NetworkQualityLevel.UNKNOWN
+    }
+    return when {
+      rttMs >= 350 || packetLossPercent >= 5.0 || bandwidthLimited -> NetworkQualityLevel.POOR
+      rttMs >= 160 || packetLossPercent >= 1.5 -> NetworkQualityLevel.FAIR
+      else -> NetworkQualityLevel.EXCELLENT
+    }
+  }
+
+  fun computeIntervalPacketLossPercent(deltaLost: Long, deltaReceived: Long): Double {
+    val safeLost = deltaLost.coerceAtLeast(0L)
+    val total = safeLost + deltaReceived.coerceAtLeast(0L)
+    if (total <= 0L) return 0.0
+    return (safeLost.toDouble() * 100.0) / total.toDouble()
+  }
+
+  fun selectProfile(
+    manualQuality: VideoQuality,
+    level: NetworkQualityLevel,
+  ): TargetCaptureProfile {
+    return when (manualQuality) {
+      VideoQuality.AUTO -> when (level) {
+        NetworkQualityLevel.POOR -> TargetCaptureProfile(
+          width = 426,
+          height = 240,
+          fps = WEAK_NETWORK_FPS,
+          minBitrateBps = 70_000,
+          maxBitrateBps = 160_000,
+          scaleResolutionDownBy = 1.0,
+          level = NetworkQualityLevel.POOR,
+          audioPrioritized = true,
+          autoDowngraded = true,
+        )
+        NetworkQualityLevel.FAIR -> TargetCaptureProfile(
+          width = 426,
+          height = 240,
+          fps = 16,
+          minBitrateBps = 85_000,
+          maxBitrateBps = 210_000,
+          scaleResolutionDownBy = 1.0,
+          level = NetworkQualityLevel.FAIR,
+          audioPrioritized = false,
+          autoDowngraded = true,
+        )
+        NetworkQualityLevel.EXCELLENT,
+        NetworkQualityLevel.UNKNOWN,
+        -> TargetCaptureProfile(
+          width = DEFAULT_CAPTURE_WIDTH,
+          height = DEFAULT_CAPTURE_HEIGHT,
+          fps = DEFAULT_CAPTURE_FPS,
+          minBitrateBps = 95_000,
+          maxBitrateBps = manualQuality.maxBitrate,
+          scaleResolutionDownBy = 1.0,
+          level = level,
+          audioPrioritized = false,
+          autoDowngraded = false,
+        )
+      }
+      VideoQuality.HIGH_360P -> when (level) {
+        NetworkQualityLevel.POOR -> TargetCaptureProfile(
+          width = 426,
+          height = 240,
+          fps = WEAK_NETWORK_FPS,
+          minBitrateBps = 80_000,
+          maxBitrateBps = 200_000,
+          scaleResolutionDownBy = 1.0,
+          level = NetworkQualityLevel.POOR,
+          audioPrioritized = true,
+          autoDowngraded = true,
+        )
+        NetworkQualityLevel.FAIR -> TargetCaptureProfile(
+          width = 640,
+          height = 360,
+          fps = 20,
+          minBitrateBps = 130_000,
+          maxBitrateBps = 380_000,
+          scaleResolutionDownBy = 1.0,
+          level = NetworkQualityLevel.FAIR,
+          audioPrioritized = false,
+          autoDowngraded = true,
+        )
+        NetworkQualityLevel.EXCELLENT,
+        NetworkQualityLevel.UNKNOWN,
+        -> TargetCaptureProfile(
+          width = 640,
+          height = 360,
+          fps = 22,
+          minBitrateBps = 150_000,
+          maxBitrateBps = manualQuality.maxBitrate,
+          scaleResolutionDownBy = 1.0,
+          level = level,
+          audioPrioritized = false,
+          autoDowngraded = false,
+        )
+      }
+      VideoQuality.HIGH_480P -> when (level) {
+        NetworkQualityLevel.POOR -> TargetCaptureProfile(
+          width = 426,
+          height = 240,
+          fps = WEAK_NETWORK_FPS,
+          minBitrateBps = 85_000,
+          maxBitrateBps = 200_000,
+          scaleResolutionDownBy = 1.0,
+          level = NetworkQualityLevel.POOR,
+          audioPrioritized = true,
+          autoDowngraded = true,
+        )
+        NetworkQualityLevel.FAIR -> TargetCaptureProfile(
+          width = 640,
+          height = 360,
+          fps = 20,
+          minBitrateBps = 150_000,
+          maxBitrateBps = 450_000,
+          scaleResolutionDownBy = 1.0,
+          level = NetworkQualityLevel.FAIR,
+          audioPrioritized = false,
+          autoDowngraded = true,
+        )
+        NetworkQualityLevel.EXCELLENT,
+        NetworkQualityLevel.UNKNOWN,
+        -> TargetCaptureProfile(
+          width = 640,
+          height = 480,
+          fps = 24,
+          minBitrateBps = 220_000,
+          maxBitrateBps = manualQuality.maxBitrate,
+          scaleResolutionDownBy = 1.0,
+          level = level,
+          audioPrioritized = false,
+          autoDowngraded = false,
+        )
+      }
+    }
+  }
+}
+
+internal object OpusSdpOptimizer {
+  fun tuneSdpForVoicePriority(sdp: String, maxAverageBitrateBps: Int = 40_000): String {
+    if (sdp.isBlank()) return sdp
+    val hadTrailingNewline = sdp.endsWith("\n")
+    val lines = sdp.replace("\r\n", "\n").split("\n").toMutableList()
+    if (hadTrailingNewline && lines.lastOrNull()?.isEmpty() == true) {
+      lines.removeAt(lines.lastIndex)
+    }
+    val audioStart = lines.indexOfFirst { it.startsWith("m=audio ") }
+    if (audioStart < 0) return sdp
+    val audioEnd = ((audioStart + 1) until lines.size).firstOrNull { lines[it].startsWith("m=") } ?: lines.size
+
+    val opusPts = mutableListOf<String>()
+    val rtpmapRegex = Regex("^a=rtpmap:(\\d+)\\s+opus/", RegexOption.IGNORE_CASE)
+    for (idx in audioStart until audioEnd) {
+      val match = rtpmapRegex.find(lines[idx]) ?: continue
+      val pt = match.groupValues[1]
+      if (pt.isNotBlank() && pt !in opusPts) opusPts += pt
+    }
+    if (opusPts.isEmpty()) return sdp
+
+    val mLineParts = lines[audioStart].split(Regex("\\s+")).filter { it.isNotBlank() }
+    if (mLineParts.size > 3) {
+      val header = mLineParts.take(3)
+      val payloadTypes = mLineParts.drop(3)
+      val reordered = opusPts.filter { it in payloadTypes } + payloadTypes.filterNot { it in opusPts }
+      lines[audioStart] = (header + reordered).joinToString(" ")
+    }
+
+    val desiredParams = linkedMapOf(
+      "minptime" to "10",
+      "useinbandfec" to "1",
+      "usedtx" to "0",
+      "stereo" to "0",
+      "sprop-stereo" to "0",
+      "maxaveragebitrate" to maxAverageBitrateBps.coerceIn(16_000, 64_000).toString(),
+      "cbr" to "0",
+    )
+
+    for (pt in opusPts) {
+      val fmtpPrefix = "a=fmtp:$pt "
+      val fmtpIdx = (audioStart until audioEnd).firstOrNull { lines[it].startsWith(fmtpPrefix) }
+      if (fmtpIdx != null) {
+        val rawParams = lines[fmtpIdx].removePrefix(fmtpPrefix).trim()
+        val parsed = linkedMapOf<String, String>()
+        if (rawParams.isNotEmpty()) {
+          rawParams.split(";").forEach { token ->
+            val clean = token.trim()
+            if (clean.isNotEmpty()) {
+              val eq = clean.indexOf('=')
+              if (eq > 0) {
+                parsed[clean.substring(0, eq).trim().lowercase()] = clean.substring(eq + 1).trim()
+              } else {
+                parsed[clean] = ""
+              }
+            }
+          }
+        }
+        desiredParams.forEach { (k, v) -> parsed[k] = v }
+        val formatted = parsed.entries.joinToString(";") { (k, v) ->
+          if (v.isEmpty()) k else "$k=$v"
+        }
+        lines[fmtpIdx] = "$fmtpPrefix$formatted"
+      } else {
+        val rtpIdx = (audioStart until audioEnd).firstOrNull {
+          lines[it].startsWith("a=rtpmap:$pt ", ignoreCase = true)
+        }
+        if (rtpIdx != null) {
+          val formatted = desiredParams.entries.joinToString(";") { (k, v) -> "$k=$v" }
+          lines.add(rtpIdx + 1, "$fmtpPrefix$formatted")
+        }
+      }
+    }
+
+    val joined = lines.joinToString("\r\n")
+    return if (hadTrailingNewline) "$joined\r\n" else joined
   }
 }
 
@@ -351,6 +626,13 @@ private class PeerSessionSlot(val peerKey: String) {
   var pendingRenegotiation: Boolean = false
   var renegotiatedOnIceConnect: Boolean = false
   var detectedPathType: NetworkPathType = NetworkPathType.UNKNOWN
+  var lastInboundPacketsLost: Long = 0L
+  var lastInboundPacketsReceived: Long = 0L
+  var lastReportedLocalLevel: NetworkQualityLevel = NetworkQualityLevel.UNKNOWN
+  var lastReportedQualitySentAtMs: Long = 0L
+  var lastNetworkUiEmitMs: Long = 0L
+  var iceRestartJob: Job? = null
+  var lastIceRestartAtMs: Long = 0L
   val gatheredCandidates: MutableList<IceCandidate> = java.util.Collections.synchronizedList(mutableListOf())
   val pendingRemoteCandidates: MutableList<IceCandidate> = java.util.Collections.synchronizedList(mutableListOf())
 }
@@ -498,10 +780,25 @@ class WebRtcEngine(context: Context) {
     private const val MAX_INCOMING_FILE_BUFFERS = 32
     private const val MAX_TRACKED_FILE_IDS = 512
     private const val MAX_DATA_CHANNEL_MESSAGE_BYTES = 4 * 1024 * 1024
+    private const val MAX_TOTAL_INCOMING_BUFFER_BYTES = 24L * 1024L * 1024L
+    private const val STALE_FILE_BUFFER_TTL_MS = 90_000L
+    private const val STATS_POLL_INTERVAL_MS = 2_500L
+    private const val UI_UPDATE_THROTTLE_MS = 300L
+    private const val ICE_RESTART_COOLDOWN_MS = 5_000L
+    private const val ICE_DISCONNECT_RESTART_DELAY_MS = 2_200L
     internal const val FILE_CHUNK_SIZE_BYTES = 16 * 1024
     internal const val MAX_BUFFERED_AMOUNT_BYTES = 1L * 1024L * 1024L
     internal const val BUFFER_POLL_DELAY_MS = 25L
     internal const val FILE_SEND_TIMEOUT_MS = 60_000L
+
+    internal val FAST_PUBLIC_STUN_SERVERS: List<String> = listOf(
+      "stun:stun.l.google.com:19302",
+      "stun:stun1.l.google.com:19302",
+      "stun:stun2.l.google.com:19302",
+      "stun:stun3.l.google.com:19302",
+      "stun:stun.cloudflare.com:3478",
+      "stun:stun.stunprotocol.org:3478",
+    )
 
     internal val FREE_TURN_SERVERS: List<TurnServerCandidate> = SmartTurnSelector.FREE_TURN_SERVERS
 
@@ -519,6 +816,9 @@ class WebRtcEngine(context: Context) {
     Log.e("WebRtcEngine", "Uncaught WebRTC coroutine error: ${throwable.message}", throwable)
   }
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
+  private val processingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + exceptionHandler)
+  @OptIn(ExperimentalCoroutinesApi::class)
+  private val inboundMessageDispatcher = Dispatchers.Default.limitedParallelism(1)
 
   @Volatile
   private var _eglBase: EglBase? = null
@@ -553,6 +853,22 @@ class WebRtcEngine(context: Context) {
   private val localTileRenderers = CopyOnWriteArraySet<SurfaceViewRenderer>()
 
   @Volatile
+  private var isCapturerRunning: Boolean = false
+  @Volatile
+  private var lastCaptureWidth: Int = AdaptiveCallQualityPolicy.DEFAULT_CAPTURE_WIDTH
+  @Volatile
+  private var lastCaptureHeight: Int = AdaptiveCallQualityPolicy.DEFAULT_CAPTURE_HEIGHT
+  @Volatile
+  private var lastCaptureFps: Int = AdaptiveCallQualityPolicy.DEFAULT_CAPTURE_FPS
+  @Volatile
+  private var currentAdaptiveProfile: AdaptiveCallQualityPolicy.TargetCaptureProfile =
+    AdaptiveCallQualityPolicy.selectProfile(VideoQuality.AUTO, NetworkQualityLevel.UNKNOWN)
+  private val statsMonitorLock = Any()
+  private var statsMonitorJob: Job? = null
+  private var consecutiveWorseSamples: Int = 0
+  private var consecutiveBetterSamples: Int = 0
+
+  @Volatile
   private var localPeerId: String = ""
 
   @Volatile
@@ -567,6 +883,7 @@ class WebRtcEngine(context: Context) {
   private val approvedDownloadFileIds = ConcurrentHashMap.newKeySet<String>()
   private val deferredMetadataEmitted = ConcurrentHashMap.newKeySet<String>()
   private val deferredFileChunks = ConcurrentHashMap<String, MutableList<JSONObject>>()
+  private val deferredBufferCreatedAtMs = ConcurrentHashMap<String, Long>()
   private var savedAudioStatesBeforeVoiceNote: Pair<Boolean, Map<String, Boolean>>? = null
   private val outgoingRingbackLock = Any()
   private var outgoingRingbackJob: Job? = null
@@ -752,6 +1069,53 @@ class WebRtcEngine(context: Context) {
     }
   }
 
+  private fun totalBufferedIncomingBytes(): Long {
+    val activeBytes = incomingFileBuffers.values.sumOf { it.currentBufferedBytes() }
+    val deferredBytes = deferredFileChunks.values.sumOf { list ->
+      synchronized(list) {
+        list.sumOf { it.safeString("data").length.toLong() * 3L / 4L }
+      }
+    }
+    return activeBytes + deferredBytes
+  }
+
+  private fun pruneStaleFileBuffers(nowMs: Long = System.currentTimeMillis()) {
+    incomingFileBuffers.entries.toList().forEach { (id, buffer) ->
+      if (nowMs - buffer.lastUpdatedMillis > STALE_FILE_BUFFER_TTL_MS) {
+        incomingFileBuffers.remove(id)?.clear()
+        deferredMetadataEmitted.remove(id)
+      }
+    }
+    deferredBufferCreatedAtMs.entries.toList().forEach { (id, createdAt) ->
+      if (nowMs - createdAt > STALE_FILE_BUFFER_TTL_MS) {
+        deferredBufferCreatedAtMs.remove(id)
+        deferredFileChunks.remove(id)?.let { list -> synchronized(list) { list.clear() } }
+        deferredMetadataEmitted.remove(id)
+      }
+    }
+    while (totalBufferedIncomingBytes() > MAX_TOTAL_INCOMING_BUFFER_BYTES) {
+      val oldestIncomingKey = incomingFileBuffers.entries
+        .minByOrNull { it.value.lastUpdatedMillis }
+        ?.key
+      if (oldestIncomingKey != null) {
+        incomingFileBuffers.remove(oldestIncomingKey)?.clear()
+        deferredMetadataEmitted.remove(oldestIncomingKey)
+        continue
+      }
+      val oldestDeferredKey = deferredBufferCreatedAtMs.entries
+        .minByOrNull { it.value }
+        ?.key
+        ?: deferredFileChunks.keys.firstOrNull()
+      if (oldestDeferredKey != null) {
+        deferredBufferCreatedAtMs.remove(oldestDeferredKey)
+        deferredFileChunks.remove(oldestDeferredKey)?.let { list -> synchronized(list) { list.clear() } }
+        deferredMetadataEmitted.remove(oldestDeferredKey)
+      } else {
+        break
+      }
+    }
+  }
+
   private fun processApprovedFileChunk(parsed: JSONObject) {
     val fileId = parsed.safeString("fileId").trim()
     if (fileId.isBlank()) return
@@ -762,8 +1126,13 @@ class WebRtcEngine(context: Context) {
     if (rawData.length > MAX_DATA_CHANNEL_MESSAGE_BYTES) return
     val chunkData = runCatching { Base64.decode(rawData, Base64.NO_WRAP) }.getOrNull() ?: return
     if (chunkData.size.toLong() > InboundPayloadSanitizer.MAX_FILE_BYTES) return
+    pruneStaleFileBuffers()
     if (incomingFileBuffers.size >= MAX_INCOMING_FILE_BUFFERS && !incomingFileBuffers.containsKey(fileId)) {
-      incomingFileBuffers.keys.firstOrNull()?.let { incomingFileBuffers.remove(it) }
+      val oldestKey = incomingFileBuffers.entries.minByOrNull { it.value.lastUpdatedMillis }?.key
+      if (oldestKey != null) {
+        incomingFileBuffers.remove(oldestKey)?.clear()
+        deferredMetadataEmitted.remove(oldestKey)
+      }
     }
     val buf = incomingFileBuffers.getOrPut(fileId) {
       ChunkAssemblyBuffer(
@@ -782,17 +1151,20 @@ class WebRtcEngine(context: Context) {
       )
     }
     if (buf.totalChunks != totalChunks) {
-      incomingFileBuffers.remove(fileId)
+      incomingFileBuffers.remove(fileId)?.clear()
+      deferredBufferCreatedAtMs.remove(fileId)
       return
     }
     val completeBytes = runCatching { buf.putChunk(chunkIndex, chunkData) }.getOrElse {
-      incomingFileBuffers.remove(fileId)
+      incomingFileBuffers.remove(fileId)?.clear()
       deferredMetadataEmitted.remove(fileId)
+      deferredBufferCreatedAtMs.remove(fileId)
       return
     }
     if (completeBytes != null) {
-      incomingFileBuffers.remove(fileId)
+      incomingFileBuffers.remove(fileId)?.clear()
       deferredMetadataEmitted.remove(fileId)
+      deferredBufferCreatedAtMs.remove(fileId)
       emitEvent(
         WebRtcEvent.FileAttachmentReceived(
           messageId = buf.messageId,
@@ -825,34 +1197,56 @@ class WebRtcEngine(context: Context) {
     val mapped = when (mode) {
       VideoQualityMode.AUTO -> VideoQuality.AUTO
       VideoQualityMode.P360 -> VideoQuality.HIGH_360P
+      VideoQualityMode.P480 -> VideoQuality.HIGH_480P
     }
     synchronized(mediaLock) {
       currentVideoQualityMode = mode
       currentVideoQuality = mapped
+      val profile = AdaptiveCallQualityPolicy.selectProfile(mapped, currentAdaptiveProfile.level)
+      currentAdaptiveProfile = profile
+      applyCaptureFormatIfRunning(profile)
       val slots = synchronized(sessionLock) { peerSessions.values.toList() }
       slots.forEach { slot ->
-        applyVideoQualityToSender(slot.videoSender, mapped)
+        applyVideoQualityToSender(slot.videoSender, mapped, profile)
+        prioritizeAudioSender(slot.audioSender, profile.audioPrioritized)
       }
     }
   }
 
   fun updateVideoQuality(quality: VideoQuality) {
-    synchronized(mediaLock) {
-      if (currentVideoQuality == quality &&
-        currentVideoQualityMode == (if (quality == VideoQuality.AUTO) VideoQualityMode.AUTO else VideoQualityMode.P360)
-      ) {
-        val slots = synchronized(sessionLock) { peerSessions.values.toList() }
-        slots.forEach { slot -> applyVideoQualityToSender(slot.videoSender, quality) }
-        return
-      }
-      currentVideoQuality = quality
-      currentVideoQualityMode = if (quality == VideoQuality.AUTO) VideoQualityMode.AUTO else VideoQualityMode.P360
+    val mappedMode = when (quality) {
+      VideoQuality.AUTO -> VideoQualityMode.AUTO
+      VideoQuality.HIGH_360P -> VideoQualityMode.P360
+      VideoQuality.HIGH_480P -> VideoQualityMode.P480
     }
-    scope.launch(Dispatchers.Default) {
+    val profile = synchronized(mediaLock) {
+      currentVideoQuality = quality
+      currentVideoQualityMode = mappedMode
+      AdaptiveCallQualityPolicy.selectProfile(quality, currentAdaptiveProfile.level).also {
+        currentAdaptiveProfile = it
+      }
+    }
+    processingScope.launch {
       synchronized(mediaLock) {
+        applyCaptureFormatIfRunning(profile)
         val slots = synchronized(sessionLock) { peerSessions.values.toList() }
         slots.forEach { slot ->
-          applyVideoQualityToSender(slot.videoSender, quality)
+          applyVideoQualityToSender(slot.videoSender, quality, profile)
+          prioritizeAudioSender(slot.audioSender, profile.audioPrioritized)
+          slot.lastNetworkUiEmitMs = System.currentTimeMillis()
+          emitEvent(
+            WebRtcEvent.NetworkQualityUpdated(
+              peerKey = slot.peerKey,
+              level = profile.level,
+              rttMs = 0,
+              packetLossPercent = 0.0,
+              width = profile.width,
+              height = profile.height,
+              fps = profile.fps,
+              audioPrioritized = profile.audioPrioritized,
+              autoDowngraded = profile.autoDowngraded,
+            )
+          )
         }
       }
     }
@@ -1095,6 +1489,10 @@ class WebRtcEngine(context: Context) {
           pendingRenegotiation = existingPrimary.pendingRenegotiation
           renegotiatedOnIceConnect = existingPrimary.renegotiatedOnIceConnect
           detectedPathType = existingPrimary.detectedPathType
+          lastIceRestartAtMs = existingPrimary.lastIceRestartAtMs
+          lastNetworkUiEmitMs = existingPrimary.lastNetworkUiEmitMs
+          existingPrimary.iceRestartJob?.cancel()
+          existingPrimary.iceRestartJob = null
           synchronized(existingPrimary.gatheredCandidates) {
             gatheredCandidates.addAll(existingPrimary.gatheredCandidates)
           }
@@ -1172,9 +1570,9 @@ class WebRtcEngine(context: Context) {
 
   private fun buildIceServers(): List<PeerConnection.IceServer> {
     val servers = mutableListOf<PeerConnection.IceServer>()
-    val addedTurnUrls = HashSet<String>()
+    val addedUrls = HashSet<String>()
 
-    // 1. إذا أدخل المستخدم خادم TURN مخصص (مثل Metered.ca)، نضعه كأول خادم في القائمة
+    // 1. خادم TURN المخصص أولاً في حال إعداده لضمان العبور عبر الشبكات المقيدة
     val rawCustomTurn = iceSettings.customTurnUrl.trim()
     val customTurnUsername = iceSettings.customTurnUsername.trim()
     val customTurnPassword = iceSettings.customTurnCredential.trim()
@@ -1193,44 +1591,53 @@ class WebRtcEngine(context: Context) {
           .setPassword(customTurnPassword)
           .createIceServer()
       }.getOrNull()?.let { customIceServer ->
-        servers += customIceServer
-        addedTurnUrls.add(customTurnUrl)
+        if (addedUrls.add(customTurnUrl)) {
+          servers += customIceServer
+        }
       }
     }
 
-    // 2. STUN (للاتصال المباشر على الشبكة المحلية)
-    servers += PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
-    servers += PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
-    servers += PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer()
+    // 2. قائمة متعددة من خوادم STUN الموثوقة والسريعة لتسريع اكتشاف المسارات بين الشبكات المختلفة
+    if (iceSettings.enablePublicStun) {
+      FAST_PUBLIC_STUN_SERVERS.forEach { stunUrl ->
+        if (addedUrls.add(stunUrl)) {
+          runCatching { PeerConnection.IceServer.builder(stunUrl).createIceServer() }.getOrNull()?.let {
+            servers += it
+          }
+        }
+      }
+    }
 
     val customStun = iceSettings.customStunUrl.trim()
-    if (customStun.startsWith("stun:", ignoreCase = true) || customStun.startsWith("stuns:", ignoreCase = true)) {
+    if ((customStun.startsWith("stun:", ignoreCase = true) || customStun.startsWith("stuns:", ignoreCase = true)) &&
+      addedUrls.add(customStun)
+    ) {
       runCatching { PeerConnection.IceServer.builder(customStun).createIceServer() }.getOrNull()?.let {
         servers += it
       }
     }
 
-    // 3. خوادم TURN الافتراضية (OpenRelay / ExpressTURN / Jami) كخيار أساسي عند فراغ الحقول أو كاحتياطي
+    // 3. خوادم TURN الافتراضية الأسرع كخيار احتياطي للشبكات الصارمة (Strict NAT / 4G / 5G)
     val primaryTurn = cachedFastestTurnCandidate ?: SmartTurnSelector.DEFAULT_FALLBACK_TURN
-    if (addedTurnUrls.add(primaryTurn.url)) {
+    if (addedUrls.add(primaryTurn.url)) {
       servers += primaryTurn.toIceServer()
     }
     cachedRankedTurnCandidates.forEach { candidate ->
-      if (addedTurnUrls.add(candidate.url)) {
+      if (addedUrls.add(candidate.url)) {
         servers += candidate.toIceServer()
       }
     }
 
-    // 4. TURN احتياطي ثابت (Jami UDP + TCP) لضمان العمل على شبكات 4G حتى في حال تعذر التخصيص
-    if (addedTurnUrls.add("turn:turn.jami.net:3478?transport=udp") &&
-      !addedTurnUrls.contains("turn:turn.jami.net:3478")
+    // 4. TURN احتياطي ثابت (Jami UDP + TCP)
+    if (addedUrls.add("turn:turn.jami.net:3478?transport=udp") &&
+      !addedUrls.contains("turn:turn.jami.net:3478")
     ) {
       servers += PeerConnection.IceServer.builder("turn:turn.jami.net:3478?transport=udp")
         .setUsername("ring")
         .setPassword("ring")
         .createIceServer()
     }
-    if (addedTurnUrls.add("turn:turn.jami.net:3478?transport=tcp")) {
+    if (addedUrls.add("turn:turn.jami.net:3478?transport=tcp")) {
       servers += PeerConnection.IceServer.builder("turn:turn.jami.net:3478?transport=tcp")
         .setUsername("ring")
         .setPassword("ring")
@@ -1280,12 +1687,26 @@ class WebRtcEngine(context: Context) {
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
           emitEvent(WebRtcEvent.IceConnectionStateChanged(slot.peerKey, state))
           if (state == PeerConnection.IceConnectionState.CONNECTED) {
+            slot.iceRestartJob?.cancel()
+            slot.iceRestartJob = null
             enableTracksAndRenegotiateOnConnected(slot)
-          } else if (state == PeerConnection.IceConnectionState.DISCONNECTED ||
-            state == PeerConnection.IceConnectionState.FAILED ||
-            state == PeerConnection.IceConnectionState.CLOSED
-          ) {
+          } else if (state == PeerConnection.IceConnectionState.COMPLETED) {
+            slot.iceRestartJob?.cancel()
+            slot.iceRestartJob = null
+          } else if (state == PeerConnection.IceConnectionState.DISCONNECTED) {
             slot.renegotiatedOnIceConnect = false
+            if (isCallActive) {
+              scheduleSilentIceRestart(slot, immediate = false)
+            }
+          } else if (state == PeerConnection.IceConnectionState.FAILED) {
+            slot.renegotiatedOnIceConnect = false
+            if (isCallActive) {
+              scheduleSilentIceRestart(slot, immediate = true)
+            }
+          } else if (state == PeerConnection.IceConnectionState.CLOSED) {
+            slot.renegotiatedOnIceConnect = false
+            slot.iceRestartJob?.cancel()
+            slot.iceRestartJob = null
           }
           if (state == PeerConnection.IceConnectionState.CONNECTED ||
             state == PeerConnection.IceConnectionState.COMPLETED
@@ -1418,6 +1839,7 @@ class WebRtcEngine(context: Context) {
             safeGetTransceivers(created).firstOrNull { runCatching { it.sender == sender }.getOrDefault(false) }?.let { t ->
               runCatching { t.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV }
             }
+            prioritizeAudioSender(sender, currentAdaptiveProfile.audioPrioritized)
           }
         }.getOrNull()
       } else if (safeGetTransceivers(created).none { runCatching { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO }.getOrDefault(false) }) {
@@ -1425,7 +1847,9 @@ class WebRtcEngine(context: Context) {
           slot.audioSender = created.addTransceiver(
             MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
             audioTransceiverInit,
-          )?.sender
+          )?.sender?.also { sender ->
+            prioritizeAudioSender(sender, currentAdaptiveProfile.audioPrioritized)
+          }
         }
       }
 
@@ -1436,7 +1860,7 @@ class WebRtcEngine(context: Context) {
             safeGetTransceivers(created).firstOrNull { runCatching { it.sender == sender }.getOrDefault(false) }?.let { t ->
               runCatching { t.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV }
             }
-            applyVideoQualityToSender(sender, currentVideoQuality)
+            applyVideoQualityToSender(sender, currentVideoQuality, currentAdaptiveProfile)
           }
         }.getOrNull()
       } else if (safeGetTransceivers(created).none { runCatching { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }.getOrDefault(false) }) {
@@ -1575,7 +1999,11 @@ class WebRtcEngine(context: Context) {
     } ?: publishAggregateMediaState()
   }
 
-  fun createOffer(isRenegotiation: Boolean = false, peerKey: String = DEFAULT_PEER_KEY) {
+  fun createOffer(
+    isRenegotiation: Boolean = false,
+    peerKey: String = DEFAULT_PEER_KEY,
+    iceRestart: Boolean = false,
+  ) {
     upnpPortMapper.ensurePortMappedAsync()
     val slot = getOrCreateSlot(peerKey)
     val pc = ensurePeerConnection(slot.peerKey) ?: return
@@ -1589,6 +2017,10 @@ class WebRtcEngine(context: Context) {
         val dc = runCatching { pc.createDataChannel("kaibacell-swarm", init) }.getOrNull()
         if (dc != null) attachDataChannel(slot, dc)
       }
+    } else if (iceRestart) {
+      slot.renegotiatedOnIceConnect = false
+      slot.gatheredCandidates.clear()
+      runCatching { pc.restartIce() }
     }
 
     val includeCallMedia = isCallActive || isCallMediaAllowed || localAudioTrack != null || localVideoTrack != null
@@ -1618,6 +2050,7 @@ class WebRtcEngine(context: Context) {
           track = audioTrack,
           existingSender = slot.audioSender,
         )
+        prioritizeAudioSender(slot.audioSender, currentAdaptiveProfile.audioPrioritized)
       }
       localVideoTrack?.let { videoTrack ->
         slot.videoSender = attachOrUpdateTrack(
@@ -1626,13 +2059,16 @@ class WebRtcEngine(context: Context) {
           track = videoTrack,
           existingSender = slot.videoSender,
         )
-        applyVideoQualityToSender(slot.videoSender, currentVideoQuality)
+        applyVideoQualityToSender(slot.videoSender, currentVideoQuality, currentAdaptiveProfile)
       }
     }
 
     val constraints = MediaConstraints().apply {
       mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", if (includeCallMedia) "true" else "false"))
       mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (includeCallMedia) "true" else "false"))
+      if (iceRestart) {
+        mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+      }
     }
 
     runCatching {
@@ -1640,6 +2076,10 @@ class WebRtcEngine(context: Context) {
         object : SimpleSdpObserver() {
           override fun onCreateSuccess(sdp: SessionDescription) {
             if (runCatching { pc.signalingState() == PeerConnection.SignalingState.CLOSED }.getOrDefault(true)) return
+            val tunedSdp = SessionDescription(
+              sdp.type,
+              OpusSdpOptimizer.tuneSdpForVoicePriority(sdp.description),
+            )
             runCatching {
               pc.setLocalDescription(
                 object : SimpleSdpObserver() {
@@ -1648,7 +2088,7 @@ class WebRtcEngine(context: Context) {
                     emitEvent(
                       WebRtcEvent.LocalDescriptionReady(
                         peerKey = slot.peerKey,
-                        description = sdp,
+                        description = tunedSdp,
                         candidates = cands,
                         isRenegotiation = isRenegotiation,
                       )
@@ -1659,7 +2099,7 @@ class WebRtcEngine(context: Context) {
                     emitEvent(WebRtcEvent.Error("فشل ضبط الوصف المحلي: $error"))
                   }
                 },
-                sdp,
+                tunedSdp,
               )
             }
           }
@@ -1713,6 +2153,7 @@ class WebRtcEngine(context: Context) {
                     }
                     negotiatedAudio.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
                     slot.audioSender = negotiatedAudio.sender
+                    prioritizeAudioSender(slot.audioSender, currentAdaptiveProfile.audioPrioritized)
                   }
                 }
                 val negotiatedVideo = safeGetTransceivers(pc).firstOrNull { t ->
@@ -1727,6 +2168,7 @@ class WebRtcEngine(context: Context) {
                     }
                     negotiatedVideo.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
                     slot.videoSender = negotiatedVideo.sender
+                    applyVideoQualityToSender(slot.videoSender, currentVideoQuality, currentAdaptiveProfile)
                   }
                 }
 
@@ -1739,6 +2181,10 @@ class WebRtcEngine(context: Context) {
                     object : SimpleSdpObserver() {
                       override fun onCreateSuccess(answerSdp: SessionDescription) {
                         if (runCatching { pc.signalingState() == PeerConnection.SignalingState.CLOSED }.getOrDefault(true)) return
+                        val tunedAnswer = SessionDescription(
+                          answerSdp.type,
+                          OpusSdpOptimizer.tuneSdpForVoicePriority(answerSdp.description),
+                        )
                         runCatching {
                           pc.setLocalDescription(
                             object : SimpleSdpObserver() {
@@ -1748,7 +2194,7 @@ class WebRtcEngine(context: Context) {
                                 emitEvent(
                                   WebRtcEvent.LocalDescriptionReady(
                                     peerKey = slot.peerKey,
-                                    description = answerSdp,
+                                    description = tunedAnswer,
                                     candidates = cands,
                                     isRenegotiation = isRenegotiation,
                                   )
@@ -1759,7 +2205,7 @@ class WebRtcEngine(context: Context) {
                                 emitEvent(WebRtcEvent.Error("فشل ضبط إجابة الاتصال: $error"))
                               }
                             },
-                            answerSdp,
+                            tunedAnswer,
                           )
                         }
                       }
@@ -2184,9 +2630,13 @@ class WebRtcEngine(context: Context) {
     }
     approvedDownloadFileIds.add(fileId)
     val buffered = deferredFileChunks.remove(fileId)
+    deferredBufferCreatedAtMs.remove(fileId)
     if (!buffered.isNullOrEmpty()) {
-      buffered.forEach { chunkJson ->
-        processApprovedFileChunk(chunkJson)
+      processingScope.launch(inboundMessageDispatcher) {
+        val snapshot = synchronized(buffered) { buffered.toList().also { buffered.clear() } }
+        snapshot.forEach { chunkJson ->
+          processApprovedFileChunk(chunkJson)
+        }
       }
       return true
     }
@@ -2725,8 +3175,12 @@ class WebRtcEngine(context: Context) {
               if (remaining <= 0 || remaining > MAX_DATA_CHANNEL_MESSAGE_BYTES) return
               val bytes = ByteArray(remaining)
               buffer.data.get(bytes)
-              val raw = bytes.toString(Charsets.UTF_8)
-              handleInboundDataChannelMessage(slot, raw)
+              processingScope.launch(inboundMessageDispatcher) {
+                runCatching {
+                  val raw = bytes.toString(Charsets.UTF_8)
+                  handleInboundDataChannelMessage(slot, raw)
+                }
+              }
             }
           }
         }
@@ -2990,6 +3444,22 @@ class WebRtcEngine(context: Context) {
               )
             }
           }
+          "net_quality" -> {
+            val levelName = parsed.safeString("level", NetworkQualityLevel.UNKNOWN.name)
+            val parsedLevel = runCatching {
+              NetworkQualityLevel.valueOf(levelName)
+            }.getOrDefault(NetworkQualityLevel.UNKNOWN)
+            val rttMs = parsed.safeInt("rttMs", 0).coerceAtLeast(0)
+            val lossPct = parsed.safeString("lossPct", "0").toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+            emitEvent(
+              WebRtcEvent.RemoteNetworkQualityReceived(
+                peerKey = slot.peerKey,
+                level = parsedLevel,
+                rttMs = rttMs,
+                packetLossPercent = lossPct,
+              )
+            )
+          }
         }
       }
       "file_meta" -> {
@@ -3019,15 +3489,25 @@ class WebRtcEngine(context: Context) {
         if (totalChunks !in 1..MAX_FILE_CHUNKS || chunkIndex !in 0 until totalChunks) return
         val isVoiceNote = parsed.safeBoolean("isVoiceNote", false)
         if (!isVoiceNote && !approvedDownloadFileIds.contains(fileId)) {
+          pruneStaleFileBuffers()
           if (deferredFileChunks.size >= MAX_INCOMING_FILE_BUFFERS && !deferredFileChunks.containsKey(fileId)) {
-            deferredFileChunks.keys.firstOrNull()?.let { deferredFileChunks.remove(it) }
+            val oldestKey = deferredBufferCreatedAtMs.entries.minByOrNull { it.value }?.key
+              ?: deferredFileChunks.keys.firstOrNull()
+            if (oldestKey != null) {
+              deferredBufferCreatedAtMs.remove(oldestKey)
+              deferredFileChunks.remove(oldestKey)?.let { oldList -> synchronized(oldList) { oldList.clear() } }
+              deferredMetadataEmitted.remove(oldestKey)
+            }
           }
+          deferredBufferCreatedAtMs.putIfAbsent(fileId, System.currentTimeMillis())
           val list = deferredFileChunks.getOrPut(fileId) { java.util.Collections.synchronizedList(mutableListOf()) }
-          synchronized(list) {
-            val currentApproxBytes = list.sumOf { it.safeString("data").length.toLong() * 3L / 4L }
-            val incomingApproxBytes = parsed.safeString("data").length.toLong() * 3L / 4L
-            if (list.size < MAX_FILE_CHUNKS && currentApproxBytes + incomingApproxBytes <= InboundPayloadSanitizer.MAX_FILE_BYTES) {
-              list.add(parsed)
+          val incomingApproxBytes = parsed.safeString("data").length.toLong() * 3L / 4L
+          if (totalBufferedIncomingBytes() + incomingApproxBytes <= MAX_TOTAL_INCOMING_BUFFER_BYTES) {
+            synchronized(list) {
+              val currentApproxBytes = list.sumOf { it.safeString("data").length.toLong() * 3L / 4L }
+              if (list.size < MAX_FILE_CHUNKS && currentApproxBytes + incomingApproxBytes <= InboundPayloadSanitizer.MAX_FILE_BYTES) {
+                list.add(parsed)
+              }
             }
           }
           if (deferredMetadataEmitted.size >= MAX_TRACKED_FILE_IDS) {
@@ -3124,6 +3604,7 @@ class WebRtcEngine(context: Context) {
               track = track,
               existingSender = slot.audioSender,
             )
+            prioritizeAudioSender(slot.audioSender, currentAdaptiveProfile.audioPrioritized)
           }
         }
       } else {
@@ -3137,6 +3618,7 @@ class WebRtcEngine(context: Context) {
                 track = track,
                 existingSender = slot.audioSender,
               )
+              prioritizeAudioSender(slot.audioSender, currentAdaptiveProfile.audioPrioritized)
             }
           }
         }
@@ -3144,6 +3626,7 @@ class WebRtcEngine(context: Context) {
       peerSessions.values.forEach { slot ->
         runCatching { slot.remoteAudioTrack?.setEnabled(true) }
       }
+      startNetworkStatsMonitor()
       // يتم إدارة مسار الصوت وتركيز الصوت عبر Telecom ConnectionService
       if (renegotiate) triggerAutoRenegotiationIfReady()
       true
@@ -3478,42 +3961,263 @@ class WebRtcEngine(context: Context) {
     audioSource = null
 
     // 2 & 3. تحرير تركيز الصوت وإعادة تعيين وضع الصوت إلى MODE_NORMAL ومسح جهاز الاتصال
+    if (localVideoTrack == null) {
+      stopNetworkStatsMonitor()
+    }
     if (resetRouting) {
       forceReleaseAudio()
     }
   }
 
-  private fun applyVideoQualityToSender(sender: RtpSender?, quality: VideoQuality) {
+  private fun prioritizeAudioSender(sender: RtpSender?, weakNetwork: Boolean) {
     if (sender == null) return
     runCatching {
       val params = sender.parameters ?: return
-      params.degradationPreference = when (quality) {
-        VideoQuality.AUTO -> RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
-        VideoQuality.HIGH_360P, VideoQuality.LOW_240P -> RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-      }
-      val minBitrate: Int = when (quality) {
-        VideoQuality.AUTO -> 150_000
-        VideoQuality.HIGH_360P -> 150_000
-        VideoQuality.LOW_240P -> 100_000
-      }
-      val targetBitrate: Int = when (quality) {
-        VideoQuality.AUTO -> 900_000
-        VideoQuality.HIGH_360P, VideoQuality.LOW_240P -> quality.maxBitrate
-      }
-      val targetFps: Int = quality.fps
-      val scaleDown: Double = when (quality) {
-        VideoQuality.AUTO -> 1.0
-        VideoQuality.HIGH_360P -> 1.33
-        VideoQuality.LOW_240P -> 2.0
-      }
-      params.encodings?.forEach { enc: RtpParameters.Encoding ->
-        enc.minBitrateBps = minBitrate
-        enc.maxBitrateBps = targetBitrate
-        enc.maxFramerate = targetFps
-        enc.scaleResolutionDownBy = scaleDown
+      params.encodings?.forEach { enc ->
+        // Always prioritize voice packets over video so speech remains crisp across weak networks
+        enc.minBitrateBps = 24_000
+        enc.maxBitrateBps = if (weakNetwork) 36_000 else 48_000
+        runCatching {
+          enc.bitratePriority = 4.0
+        }
+        runCatching {
+          enc.networkPriority = 3 // HIGH priority for Opus voice packets
+        }
       }
       sender.setParameters(params)
     }
+  }
+
+  private fun applyCaptureFormatIfRunning(profile: AdaptiveCallQualityPolicy.TargetCaptureProfile) {
+    val capturer = videoCapturer ?: return
+    if (!isCapturerRunning) return
+    if (lastCaptureWidth == profile.width &&
+      lastCaptureHeight == profile.height &&
+      lastCaptureFps == profile.fps
+    ) {
+      return
+    }
+    runCatching {
+      capturer.changeCaptureFormat(profile.width, profile.height, profile.fps)
+      lastCaptureWidth = profile.width
+      lastCaptureHeight = profile.height
+      lastCaptureFps = profile.fps
+    }
+  }
+
+  private fun applyVideoQualityToSender(
+    sender: RtpSender?,
+    quality: VideoQuality,
+    profile: AdaptiveCallQualityPolicy.TargetCaptureProfile =
+      AdaptiveCallQualityPolicy.selectProfile(quality, currentAdaptiveProfile.level),
+  ) {
+    if (sender == null) return
+    runCatching {
+      val params = sender.parameters ?: return
+      params.degradationPreference = when {
+        profile.level == NetworkQualityLevel.POOR || profile.level == NetworkQualityLevel.FAIR ->
+          RtpParameters.DegradationPreference.BALANCED
+        quality == VideoQuality.AUTO -> RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+        else -> RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+      }
+      params.encodings?.forEach { enc: RtpParameters.Encoding ->
+        enc.minBitrateBps = profile.minBitrateBps
+        enc.maxBitrateBps = profile.maxBitrateBps
+        enc.maxFramerate = profile.fps
+        enc.scaleResolutionDownBy = profile.scaleResolutionDownBy
+        runCatching {
+          enc.bitratePriority = if (profile.audioPrioritized) 0.5 else 1.0
+        }
+        runCatching {
+          enc.networkPriority = if (profile.audioPrioritized) 1 else 2 // LOW when audio-prioritized, MEDIUM otherwise
+        }
+      }
+      sender.setParameters(params)
+    }
+  }
+
+  private fun startNetworkStatsMonitor() {
+    synchronized(statsMonitorLock) {
+      if (statsMonitorJob?.isActive == true) return
+      consecutiveWorseSamples = 0
+      consecutiveBetterSamples = 0
+      statsMonitorJob = processingScope.launch {
+        while (isActive && (isCallActive || localAudioTrack != null || localVideoTrack != null)) {
+          delay(STATS_POLL_INTERVAL_MS)
+          if (!isCallActive && localAudioTrack == null && localVideoTrack == null) break
+          val slots = synchronized(sessionLock) { peerSessions.values.toList() }
+          if (slots.isEmpty()) continue
+          slots.forEach { slot ->
+            evaluatePeerConnectionStats(slot)
+          }
+        }
+      }
+    }
+  }
+
+  private fun stopNetworkStatsMonitor() {
+    synchronized(statsMonitorLock) {
+      statsMonitorJob?.cancel()
+      statsMonitorJob = null
+      consecutiveWorseSamples = 0
+      consecutiveBetterSamples = 0
+    }
+  }
+
+  private suspend fun evaluatePeerConnectionStats(slot: PeerSessionSlot) {
+    val pc = slot.peerConnection ?: return
+    if (!isPeerConnectionAlive(pc)) return
+    val report = withTimeoutOrNull(1_200L) {
+      suspendCancellableCoroutine<org.webrtc.RTCStatsReport?> { cont ->
+        val dispatched = runCatching {
+          pc.getStats { r ->
+            if (cont.isActive) cont.resume(r)
+          }
+        }.isSuccess
+        if (!dispatched && cont.isActive) cont.resume(null)
+      }
+    } ?: return
+
+    val statsMap = report.statsMap
+    var rttMs = 0
+    var totalLost = 0L
+    var totalReceived = 0L
+    var bandwidthLimited = false
+    var hasStatsSample = false
+
+    for (stat in statsMap.values) {
+      when (stat.type) {
+        "candidate-pair" -> {
+          val stateStr = stat.members["state"]?.toString()
+          val nominated = stat.members["nominated"] == true
+          if (stateStr == "succeeded" || nominated) {
+            val rttSec = (stat.members["currentRoundTripTime"] as? Number)?.toDouble()
+            if (rttSec != null && rttSec > 0.0) {
+              rttMs = (rttSec * 1000.0).roundToInt().coerceAtLeast(1)
+              hasStatsSample = true
+            }
+          }
+        }
+        "inbound-rtp" -> {
+          val lost = (stat.members["packetsLost"] as? Number)?.toLong() ?: 0L
+          val received = (stat.members["packetsReceived"] as? Number)?.toLong() ?: 0L
+          if (lost > 0L || received > 0L) hasStatsSample = true
+          totalLost += lost.coerceAtLeast(0L)
+          totalReceived += received.coerceAtLeast(0L)
+        }
+        "outbound-rtp" -> {
+          val kind = stat.members["kind"]?.toString() ?: stat.members["mediaType"]?.toString()
+          if (kind == "video") {
+            val lim = stat.members["qualityLimitationReason"]?.toString()
+            if (lim == "bandwidth" || lim == "cpu") {
+              bandwidthLimited = true
+              hasStatsSample = true
+            }
+          }
+        }
+      }
+    }
+
+    val deltaLost = (totalLost - slot.lastInboundPacketsLost).coerceAtLeast(0L)
+    val deltaReceived = (totalReceived - slot.lastInboundPacketsReceived).coerceAtLeast(0L)
+    slot.lastInboundPacketsLost = totalLost
+    slot.lastInboundPacketsReceived = totalReceived
+
+    val lossPct = AdaptiveCallQualityPolicy.computeIntervalPacketLossPercent(deltaLost, deltaReceived)
+    val measuredLevel = AdaptiveCallQualityPolicy.evaluateNetworkLevel(
+      rttMs = rttMs,
+      packetLossPercent = lossPct,
+      bandwidthLimited = bandwidthLimited,
+      hasSample = hasStatsSample,
+    )
+
+    val prevProfile = currentAdaptiveProfile
+    val currentSeverity = prevProfile.level.ordinal
+    val measuredSeverity = measuredLevel.ordinal
+    val effectiveLevel = when {
+      measuredLevel == NetworkQualityLevel.UNKNOWN -> prevProfile.level
+      measuredSeverity > currentSeverity -> {
+        consecutiveWorseSamples++
+        consecutiveBetterSamples = 0
+        if (consecutiveWorseSamples >= 2 || measuredLevel == NetworkQualityLevel.POOR && lossPct >= 8.0) {
+          consecutiveWorseSamples = 0
+          measuredLevel
+        } else {
+          prevProfile.level.takeIf { it != NetworkQualityLevel.UNKNOWN } ?: measuredLevel
+        }
+      }
+      measuredSeverity < currentSeverity -> {
+        consecutiveBetterSamples++
+        consecutiveWorseSamples = 0
+        if (consecutiveBetterSamples >= 3) {
+          consecutiveBetterSamples = 0
+          measuredLevel
+        } else {
+          prevProfile.level
+        }
+      }
+      else -> {
+        consecutiveWorseSamples = 0
+        consecutiveBetterSamples = 0
+        measuredLevel
+      }
+    }
+
+    val now = System.currentTimeMillis()
+    val nextProfile = AdaptiveCallQualityPolicy.selectProfile(currentVideoQuality, effectiveLevel)
+    val profileChanged = nextProfile != prevProfile
+    if (profileChanged) {
+      synchronized(mediaLock) {
+        currentAdaptiveProfile = nextProfile
+        applyCaptureFormatIfRunning(nextProfile)
+        applyVideoQualityToSender(slot.videoSender, currentVideoQuality, nextProfile)
+        prioritizeAudioSender(slot.audioSender, nextProfile.audioPrioritized)
+      }
+    }
+
+    val levelChanged = effectiveLevel != prevProfile.level
+    if (levelChanged || profileChanged || (now - slot.lastNetworkUiEmitMs) >= UI_UPDATE_THROTTLE_MS) {
+      slot.lastNetworkUiEmitMs = now
+      emitEvent(
+        WebRtcEvent.NetworkQualityUpdated(
+          peerKey = slot.peerKey,
+          level = effectiveLevel,
+          rttMs = rttMs,
+          packetLossPercent = lossPct,
+          width = nextProfile.width,
+          height = nextProfile.height,
+          fps = nextProfile.fps,
+          audioPrioritized = nextProfile.audioPrioritized,
+          autoDowngraded = nextProfile.autoDowngraded,
+        )
+      )
+    }
+
+    if (effectiveLevel != NetworkQualityLevel.UNKNOWN &&
+      (slot.lastReportedLocalLevel != effectiveLevel || now - slot.lastReportedQualitySentAtMs >= 10_000L)
+    ) {
+      slot.lastReportedLocalLevel = effectiveLevel
+      slot.lastReportedQualitySentAtMs = now
+      sendNetworkQualityNoticeToSlot(slot, effectiveLevel, rttMs, lossPct)
+    }
+  }
+
+  private fun sendNetworkQualityNoticeToSlot(
+    slot: PeerSessionSlot,
+    level: NetworkQualityLevel,
+    rttMs: Int,
+    lossPct: Double,
+  ) {
+    sendControlMessageToSlot(
+      slot,
+      JSONObject().apply {
+        put("kind", "ctrl")
+        put("action", "net_quality")
+        put("level", level.name)
+        put("rttMs", rttMs)
+        put("lossPct", "%.1f".format(java.util.Locale.US, lossPct))
+      },
+    )
   }
 
   fun startVideo(
@@ -3536,12 +4240,31 @@ class WebRtcEngine(context: Context) {
       isCallActive = true
       isCallMediaAllowed = true
       currentVideoQuality = quality
-      currentVideoQualityMode = if (quality == VideoQuality.AUTO) VideoQualityMode.AUTO else VideoQualityMode.P360
+      currentVideoQualityMode = when (quality) {
+        VideoQuality.AUTO -> VideoQualityMode.AUTO
+        VideoQuality.HIGH_360P -> VideoQualityMode.P360
+        VideoQuality.HIGH_480P -> VideoQualityMode.P480
+      }
+      val profile = AdaptiveCallQualityPolicy.selectProfile(quality, currentAdaptiveProfile.level)
+      currentAdaptiveProfile = profile
       if (peerSessions.isEmpty()) ensurePeerConnection(DEFAULT_PEER_KEY)
-      val capWidth = quality.width
-      val capHeight = quality.height
-      val capFps = quality.fps
+      val capWidth = profile.width
+      val capHeight = profile.height
+      val capFps = profile.fps
       if (localVideoTrack != null) {
+        if (!isCapturerRunning) {
+          videoCapturer?.let { cap ->
+            runCatching {
+              cap.startCapture(capWidth, capHeight, capFps)
+              isCapturerRunning = true
+              lastCaptureWidth = capWidth
+              lastCaptureHeight = capHeight
+              lastCaptureFps = capFps
+            }
+          }
+        } else {
+          applyCaptureFormatIfRunning(profile)
+        }
         localVideoTrack?.let { track ->
           runCatching { track.setEnabled(true) }
           localRenderer?.let { renderer ->
@@ -3563,10 +4286,11 @@ class WebRtcEngine(context: Context) {
                 track = track,
                 existingSender = slot.videoSender,
               )
-              applyVideoQualityToSender(slot.videoSender, quality)
+              applyVideoQualityToSender(slot.videoSender, quality, profile)
             }
           }
         }
+        startNetworkStatsMonitor()
         if (renegotiate) triggerAutoRenegotiationIfReady()
         return@synchronized true
       }
@@ -3588,6 +4312,10 @@ class WebRtcEngine(context: Context) {
       createdSource = source
       capturer.initialize(helper, appContext, source.capturerObserver)
       capturer.startCapture(capWidth, capHeight, capFps)
+      isCapturerRunning = true
+      lastCaptureWidth = capWidth
+      lastCaptureHeight = capHeight
+      lastCaptureFps = capFps
 
       val track = factory.createVideoTrack("ARDAMSv0", source)
       createdTrack = track
@@ -3616,9 +4344,10 @@ class WebRtcEngine(context: Context) {
             track = track,
             existingSender = slot.videoSender,
           )
-          applyVideoQualityToSender(slot.videoSender, quality)
+          applyVideoQualityToSender(slot.videoSender, quality, profile)
         }
       }
+      startNetworkStatsMonitor()
       if (renegotiate) triggerAutoRenegotiationIfReady()
       true
     }.getOrElse { err ->
@@ -3627,6 +4356,7 @@ class WebRtcEngine(context: Context) {
         runCatching { createdTrack?.dispose() }
       }
       if (videoCapturer == null) {
+        isCapturerRunning = false
         runCatching { createdCapturer?.stopCapture() }
         runCatching { createdCapturer?.dispose() }
       }
@@ -3647,7 +4377,25 @@ class WebRtcEngine(context: Context) {
   }
 
   fun setCameraEnabled(enabled: Boolean) {
-    runCatching { localVideoTrack?.setEnabled(enabled) }
+    synchronized(mediaLock) {
+      if (enabled) {
+        if (!isCapturerRunning) {
+          videoCapturer?.let { cap ->
+            runCatching {
+              cap.startCapture(lastCaptureWidth, lastCaptureHeight, lastCaptureFps)
+              isCapturerRunning = true
+            }
+          }
+        }
+        runCatching { localVideoTrack?.setEnabled(true) }
+      } else {
+        runCatching { localVideoTrack?.setEnabled(false) }
+        if (isCapturerRunning) {
+          runCatching { videoCapturer?.stopCapture() }
+          isCapturerRunning = false
+        }
+      }
+    }
   }
 
   fun switchCamera(onSwitched: (Boolean) -> Unit) {
@@ -3675,6 +4423,7 @@ class WebRtcEngine(context: Context) {
   }
 
   fun stopVideo() = synchronized(mediaLock) {
+    isCapturerRunning = false
     runCatching {
       runCatching { localVideoTrack?.setEnabled(false) }
       localRenderer?.let { renderer -> runCatching { localVideoTrack?.removeSink(renderer) } }
@@ -3703,6 +4452,9 @@ class WebRtcEngine(context: Context) {
     videoSource = null
     runCatching { surfaceTextureHelper?.dispose() }
     surfaceTextureHelper = null
+    if (localAudioTrack == null && !isCallActive) {
+      stopNetworkStatsMonitor()
+    }
   }
 
   fun sendRenegotiationOfferOverDataChannel(sdp: SessionDescription, peerKey: String = DEFAULT_PEER_KEY): Boolean {
@@ -3727,6 +4479,60 @@ class WebRtcEngine(context: Context) {
         put("sdp", sdp.description)
       },
     )
+  }
+
+  private fun scheduleSilentIceRestart(slot: PeerSessionSlot, immediate: Boolean) {
+    if (!isCallActive) return
+    val pc = slot.peerConnection ?: return
+    if (!isPeerConnectionAlive(pc)) return
+    val now = System.currentTimeMillis()
+    if (now - slot.lastIceRestartAtMs < ICE_RESTART_COOLDOWN_MS && slot.iceRestartJob?.isActive == true) {
+      return
+    }
+    slot.iceRestartJob?.cancel()
+    slot.iceRestartJob = scope.launch {
+      if (!immediate) {
+        delay(ICE_DISCONNECT_RESTART_DELAY_MS)
+      }
+      if (!isCallActive) return@launch
+      val livePc = slot.peerConnection ?: return@launch
+      if (!isPeerConnectionAlive(livePc)) return@launch
+      val iceState = runCatching { livePc.iceConnectionState() }.getOrNull()
+      if (!immediate &&
+        (iceState == PeerConnection.IceConnectionState.CONNECTED ||
+          iceState == PeerConnection.IceConnectionState.COMPLETED)
+      ) {
+        return@launch
+      }
+      val elapsed = System.currentTimeMillis() - slot.lastIceRestartAtMs
+      if (elapsed < ICE_RESTART_COOLDOWN_MS) {
+        delay(ICE_RESTART_COOLDOWN_MS - elapsed)
+      }
+      if (!isCallActive || !isPeerConnectionAlive(slot.peerConnection)) return@launch
+      slot.lastIceRestartAtMs = System.currentTimeMillis()
+      val sigState = runCatching { livePc.signalingState() }.getOrNull()
+      if (sigState == PeerConnection.SignalingState.STABLE) {
+        createOffer(
+          isRenegotiation = true,
+          peerKey = slot.peerKey,
+          iceRestart = true,
+        )
+      } else {
+        slot.pendingRenegotiation = true
+        runCatching { livePc.restartIce() }
+      }
+    }
+  }
+
+  fun triggerIceRestartForActiveCalls() {
+    if (!isCallActive) return
+    val slots = synchronized(sessionLock) { peerSessions.values.toList() }
+    slots.forEach { slot ->
+      val pc = slot.peerConnection ?: return@forEach
+      if (isPeerConnectionAlive(pc)) {
+        scheduleSilentIceRestart(slot, immediate = true)
+      }
+    }
   }
 
   private fun triggerAutoRenegotiationForSlot(slot: PeerSessionSlot) {
@@ -3802,6 +4608,10 @@ class WebRtcEngine(context: Context) {
   }
 
   private fun disposeSlotResources(slot: PeerSessionSlot) {
+    slot.iceRestartJob?.cancel()
+    slot.iceRestartJob = null
+    slot.lastIceRestartAtMs = 0L
+    slot.lastNetworkUiEmitMs = 0L
     slot.remoteRenderer?.let { r -> runCatching { slot.remoteVideoTrack?.removeSink(r) } }
     slot.remoteRenderer = null
     slot.boundVideoTrack = null
@@ -3820,6 +4630,10 @@ class WebRtcEngine(context: Context) {
     slot.pendingRenegotiation = false
     slot.renegotiatedOnIceConnect = false
     slot.detectedPathType = NetworkPathType.UNKNOWN
+    slot.lastInboundPacketsLost = 0L
+    slot.lastInboundPacketsReceived = 0L
+    slot.lastReportedLocalLevel = NetworkQualityLevel.UNKNOWN
+    slot.lastReportedQualitySentAtMs = 0L
     slot.gatheredCandidates.clear()
     slot.pendingRemoteCandidates.clear()
     val dc = slot.dataChannel
@@ -3847,6 +4661,7 @@ class WebRtcEngine(context: Context) {
 
   fun resetForNewCall(peerKey: String? = null, forIncomingRing: Boolean = false) {
     stopOutgoingRingbackTone()
+    stopNetworkStatsMonitor()
     stopAudioWatchdog()
     stopVideo()
     stopAudio(resetRouting = !forIncomingRing)
@@ -3858,8 +4673,10 @@ class WebRtcEngine(context: Context) {
     if (peerKey.isNullOrBlank()) {
       currentVideoQualityMode = VideoQualityMode.AUTO
       currentVideoQuality = VideoQuality.AUTO
+      currentAdaptiveProfile = AdaptiveCallQualityPolicy.selectProfile(VideoQuality.AUTO, NetworkQualityLevel.UNKNOWN)
     }
     savedAudioStatesBeforeVoiceNote = null
+    incomingFileBuffers.values.forEach { it.clear() }
     incomingFileBuffers.clear()
     val slotsToDispose = synchronized(sessionLock) {
       if (peerKey.isNullOrBlank()) {
@@ -3914,14 +4731,16 @@ class WebRtcEngine(context: Context) {
   }
 
   fun resetConnection(restartAudioWatchdog: Boolean = true) {
-    // 1. إيقاف نغمة الانتظار وتدمير مسارات الصوت والفيديو
+    // 1. إيقاف نغمة الانتظار والمراقبة وتدمير مسارات الصوت والفيديو
     stopOutgoingRingbackTone()
+    stopNetworkStatsMonitor()
     isCallActive = false
     isCallMediaAllowed = false
     stopVideo()
     stopAudio()
     currentVideoQualityMode = VideoQualityMode.AUTO
     currentVideoQuality = VideoQuality.AUTO
+    currentAdaptiveProfile = AdaptiveCallQualityPolicy.selectProfile(VideoQuality.AUTO, NetworkQualityLevel.UNKNOWN)
     savedAudioStatesBeforeVoiceNote = null
 
     // 2. إغلاق اتصالات الأقران (PeerConnections) وتدميرها بشكل ذري آمن
@@ -3929,10 +4748,15 @@ class WebRtcEngine(context: Context) {
       peerSessions.values.toList().also { peerSessions.clear() }
     }
     slotsToDispose.forEach { disposeSlotResources(it) }
+    incomingFileBuffers.values.forEach { it.clear() }
     incomingFileBuffers.clear()
+    deferredFileChunks.values.forEach { list -> synchronized(list) { list.clear() } }
     deferredFileChunks.clear()
+    deferredBufferCreatedAtMs.clear()
     deferredMetadataEmitted.clear()
     approvedDownloadFileIds.clear()
+    cachedAvatarUri = null
+    cachedAvatarBase64 = null
     publishAggregateMediaState()
     emitEvent(WebRtcEvent.NetworkPathDetected(DEFAULT_PEER_KEY, NetworkPathType.UNKNOWN))
 
@@ -3943,6 +4767,7 @@ class WebRtcEngine(context: Context) {
 
   fun dispose() {
     upnpPortMapper.dispose()
+    stopNetworkStatsMonitor()
     resetConnection(restartAudioWatchdog = false)
     forceReleaseAudio()
     attachLocalRenderer(null)
@@ -3953,11 +4778,14 @@ class WebRtcEngine(context: Context) {
       runCatching { _eglBase?.release() }
       _eglBase = null
     }
+    processingScope.cancel()
     scope.cancel()
   }
 
   private fun emitEvent(event: WebRtcEvent) {
-    scope.launch { _events.emit(event) }
+    if (!_events.tryEmit(event)) {
+      processingScope.launch { _events.emit(event) }
+    }
   }
 
   private open class SimpleSdpObserver : SdpObserver {

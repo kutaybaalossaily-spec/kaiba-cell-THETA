@@ -647,16 +647,18 @@ class MirsalCoreTest {
   }
 
   @Test
-  fun `video call quality defaults to AUTO and provides Auto and 360p localized labels`() {
+  fun `video call quality defaults to AUTO and provides 240p Auto, 360p, and 480p localized labels`() {
     val defaultCallState = com.example.model.CallState()
     assertEquals(com.example.model.VideoQualityMode.AUTO, defaultCallState.videoQualityMode)
 
     val ar = com.example.ui.theme.stringsFor(com.example.model.AppLanguage.ARABIC)
     val en = com.example.ui.theme.stringsFor(com.example.model.AppLanguage.ENGLISH)
-    assertEquals("تلقائي", ar.extra.videoQualityAutoChip)
+    assertEquals("240p (تلقائي)", ar.extra.videoQualityAutoChip)
     assertEquals("360p", ar.extra.videoQuality360Chip)
-    assertEquals("Auto", en.extra.videoQualityAutoChip)
+    assertEquals("480p", ar.extra.videoQuality480Chip)
+    assertEquals("240p (Auto)", en.extra.videoQualityAutoChip)
     assertEquals("360p", en.extra.videoQuality360Chip)
+    assertEquals("480p", en.extra.videoQuality480Chip)
   }
 
   @Test

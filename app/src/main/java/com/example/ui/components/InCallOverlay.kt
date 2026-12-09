@@ -49,8 +49,10 @@ import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PresentToAll
+import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -100,6 +102,8 @@ import com.example.model.CallState
 import com.example.model.ChatMessage
 import com.example.model.ConnectionStatus
 import com.example.model.DecentralizedPeer
+import com.example.model.NetworkQualityInfo
+import com.example.model.NetworkQualityLevel
 import com.example.model.VideoQuality
 import com.example.ui.theme.BrandAccept
 import com.example.ui.theme.BrandBackground
@@ -238,6 +242,9 @@ fun InCallOverlay(
   var pipOffsetX by remember { mutableFloatStateOf(0f) }
   var pipOffsetY by remember { mutableFloatStateOf(0f) }
   val showGroupGrid = callState.isGroupCall || callState.participants.size > 2
+  val contactsAvatarByPeerId = remember(contacts) {
+    contacts.associate { it.peerId.lowercase() to it.avatarBase64 }
+  }
 
   BoxWithConstraints(
     modifier = modifier
@@ -285,7 +292,7 @@ fun InCallOverlay(
         contentPadding = if (compactPipLayout) {
           PaddingValues(6.dp)
         } else {
-          PaddingValues(top = 74.dp, bottom = 112.dp, start = 12.dp, end = 12.dp)
+          PaddingValues(top = 86.dp, bottom = 124.dp, start = 12.dp, end = 12.dp)
         },
         horizontalArrangement = Arrangement.spacedBy(if (compactPipLayout) 4.dp else 10.dp),
         verticalArrangement = Arrangement.spacedBy(if (compactPipLayout) 4.dp else 10.dp),
@@ -299,7 +306,7 @@ fun InCallOverlay(
           contentType = { "participant_tile" },
         ) { participant ->
           val remoteTileAvatar = if (participant.isLocal) null else {
-            contacts.firstOrNull { it.peerId.equals(participant.peerId, ignoreCase = true) }?.avatarBase64
+            contactsAvatarByPeerId[participant.peerId.lowercase()]
           }
           ParticipantGridTile(
             participant = participant,
@@ -327,9 +334,9 @@ fun InCallOverlay(
       )
 
       if (!callState.hasRemoteVideo) {
-        val remotePeerAvatarBase64 = remember(callState.remotePeerId, contacts) {
+        val remotePeerAvatarBase64 = remember(callState.remotePeerId, contactsAvatarByPeerId) {
           if (callState.remotePeerId.isBlank()) null
-          else contacts.firstOrNull { it.peerId.equals(callState.remotePeerId, ignoreCase = true) }?.avatarBase64
+          else contactsAvatarByPeerId[callState.remotePeerId.lowercase()]
         }
         Box(
           modifier = Modifier
@@ -382,15 +389,10 @@ fun InCallOverlay(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
-              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                Text(
-                  text = formatCallDuration(callState.callDurationSeconds),
-                  fontFamily = JetBrainsMonoFamily,
-                  style = MaterialTheme.typography.labelSmall,
-                  fontWeight = FontWeight.Bold,
-                  color = BrandAccept,
-                )
-              }
+              IsolatedCallTimerText(
+                durationSecondsProvider = { callState.callDurationSeconds },
+                style = MaterialTheme.typography.labelSmall,
+              )
             }
           } else {
             Surface(
@@ -442,7 +444,11 @@ fun InCallOverlay(
                   textAlign = TextAlign.Center,
                 )
                 Text(
-                  text = if (callState.isVideoActive) strings.waitingRemoteVideo else strings.encryptedVoiceCall,
+                  text = when {
+                    callState.isVideoActive -> strings.waitingRemoteVideo
+                    callState.requestedVideoCall && !callState.isCameraEnabled -> strings.extra.cameraPausedAudioOnlyHint
+                    else -> strings.encryptedVoiceCall
+                  },
                   style = MaterialTheme.typography.bodyMedium,
                   color = BrandTextSecondary,
                   textAlign = TextAlign.Center,
@@ -458,18 +464,14 @@ fun InCallOverlay(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                   ) {
                     Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(BrandAccept))
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                      Text(
-                        text = formatCallDuration(callState.callDurationSeconds),
-                        fontFamily = JetBrainsMonoFamily,
-                        style = MaterialTheme.typography.titleLarge.copy(
-                          fontSize = 20.sp,
-                          fontWeight = FontWeight.Bold,
-                        ),
-                        color = BrandAccept,
-                        modifier = Modifier.testTag("active_call_duration_timer"),
-                      )
-                    }
+                    IsolatedCallTimerText(
+                      durationSecondsProvider = { callState.callDurationSeconds },
+                      style = MaterialTheme.typography.titleLarge.copy(
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                      ),
+                      modifier = Modifier.testTag("active_call_duration_timer"),
+                    )
                   }
                 }
               }
@@ -528,16 +530,11 @@ fun InCallOverlay(
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f, fill = false),
             )
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-              Text(
-                text = formatCallDuration(callState.callDurationSeconds),
-                fontFamily = JetBrainsMonoFamily,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
-                color = BrandAccept,
-                modifier = Modifier.testTag("incall_header_duration_timer"),
-              )
-            }
+            IsolatedCallTimerText(
+              durationSecondsProvider = { callState.callDurationSeconds },
+              style = MaterialTheme.typography.labelLarge,
+              modifier = Modifier.testTag("incall_header_duration_timer"),
+            )
           }
         }
 
@@ -620,6 +617,28 @@ fun InCallOverlay(
         }
       }
 
+      InCallNetworkQualityBanner(
+        networkQuality = callState.networkQuality,
+        isVideoActive = callState.isVideoActive,
+      )
+
+      AnimatedVisibility(visible = callState.statusText.isNotBlank() && callState.lifecycleState == CallLifecycleState.CONNECTED) {
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = StatusWarningBg.copy(alpha = 0.90f),
+          border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.55f)),
+          modifier = Modifier.testTag("incall_reconnecting_badge"),
+        ) {
+          Text(
+            text = callState.statusText,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = StatusWarning,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+          )
+        }
+      }
+
       AnimatedVisibility(visible = !callState.screenShareNotice.isNullOrBlank()) {
         Surface(
           shape = MaterialTheme.shapes.small,
@@ -697,25 +716,38 @@ fun InCallOverlay(
               modifier = Modifier.fillMaxSize().background(BrandCard),
               contentAlignment = Alignment.Center,
             ) {
-              if (myAvatarUri.isNotBlank()) {
-                PeerAvatar(
-                  title = strings.youLabel,
-                  seed = "local_avatar",
-                  imageUri = myAvatarUri,
-                  presence = null,
-                  size = 58.dp,
-                  showPresenceDot = false,
-                  borderColor = BrandCard,
-                )
-              } else {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                  Icon(
-                    imageVector = Icons.Rounded.VideocamOff,
-                    contentDescription = strings.cameraOffDesc,
-                    tint = BrandTextSecondary,
-                    modifier = Modifier.size(28.dp),
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(8.dp),
+              ) {
+                if (myAvatarUri.isNotBlank()) {
+                  PeerAvatar(
+                    title = strings.youLabel,
+                    seed = "local_avatar",
+                    imageUri = myAvatarUri,
+                    presence = null,
+                    size = 54.dp,
+                    showPresenceDot = false,
+                    borderColor = BrandCard,
                   )
+                } else {
+                  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Icon(
+                      imageVector = Icons.Rounded.VideocamOff,
+                      contentDescription = strings.cameraOffDesc,
+                      tint = BrandTextSecondary,
+                      modifier = Modifier.size(26.dp),
+                    )
+                  }
                 }
+                Text(
+                  text = strings.localAudioActiveHint,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = BrandTextSecondary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
               }
             }
           }
@@ -850,11 +882,22 @@ fun InCallOverlay(
             modifier = Modifier.weight(1f),
           )
           if (callState.isVideoActive || callState.requestedVideoCall) {
+            val isCamOn = callState.isVideoActive && callState.isCameraEnabled
+            SecondaryDockChip(
+              icon = if (isCamOn) Icons.Rounded.VideocamOff else Icons.Rounded.Videocam,
+              label = if (isCamOn) strings.extra.pauseCameraAudioOnlyBtn else strings.extra.resumeCameraVideoBtn,
+              active = !isCamOn,
+              activeTint = BrandAccept,
+              onClick = onToggleCamera,
+              tag = "incall_pause_camera_button",
+              contentDesc = if (isCamOn) strings.extra.pauseCameraAudioOnlyBtn else strings.extra.resumeCameraVideoBtn,
+              modifier = Modifier.weight(1.15f),
+            )
             var showQualityMenu by remember { mutableStateOf(false) }
-            val activeLabel = if (currentVideoQuality == VideoQuality.AUTO) {
-              strings.extra.videoQualityAutoChip
-            } else {
-              currentVideoQuality.arabicLabel
+            val activeLabel = when (currentVideoQuality) {
+              VideoQuality.AUTO -> strings.extra.videoQualityAutoChip
+              VideoQuality.HIGH_360P -> strings.extra.videoQuality360Chip
+              VideoQuality.HIGH_480P -> strings.extra.videoQuality480Chip
             }
             Box(modifier = Modifier.weight(1f)) {
               SecondaryDockChip(
@@ -873,10 +916,10 @@ fun InCallOverlay(
                 containerColor = BrandCard,
               ) {
                 VideoQuality.entries.forEach { quality ->
-                  val optionLabel = if (quality == VideoQuality.AUTO) {
-                    strings.extra.videoQualityAutoChip
-                  } else {
-                    quality.arabicLabel
+                  val optionLabel = when (quality) {
+                    VideoQuality.AUTO -> strings.extra.videoQualityAutoChip
+                    VideoQuality.HIGH_360P -> strings.extra.videoQuality360Chip
+                    VideoQuality.HIGH_480P -> strings.extra.videoQuality480Chip
                   }
                   val isSelected = currentVideoQuality == quality
                   DropdownMenuItem(
@@ -900,10 +943,10 @@ fun InCallOverlay(
                     onClick = {
                       showQualityMenu = false
                       onSelectVideoQuality(quality)
-                      val toastMsg = if (strings.extra.videoQualityAutoChip == "Auto") {
-                        "Video quality set to $optionLabel"
+                      val toastMsg = if (strings.isArabic) {
+                        "تم تغيير جودة الفيديو إلى $optionLabel"
                       } else {
-                        "تم تغيير جودة الفيديو إلى ${quality.arabicLabel}"
+                        "Video quality set to $optionLabel"
                       }
                       Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
                     },
@@ -1335,6 +1378,109 @@ private fun SecondaryDockChip(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
+    }
+  }
+}
+
+@Composable
+private fun IsolatedCallTimerText(
+  durationSecondsProvider: () -> Long,
+  style: androidx.compose.ui.text.TextStyle,
+  modifier: Modifier = Modifier,
+) {
+  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+    Text(
+      text = formatCallDuration(durationSecondsProvider()),
+      fontFamily = JetBrainsMonoFamily,
+      style = style,
+      fontWeight = FontWeight.Bold,
+      color = BrandAccept,
+      modifier = modifier,
+    )
+  }
+}
+
+@Composable
+private fun InCallNetworkQualityBanner(
+  networkQuality: NetworkQualityInfo,
+  isVideoActive: Boolean,
+) {
+  val strings = LocalStrings.current
+  val effectiveLevel = networkQuality.effectiveLevel
+  if (effectiveLevel == NetworkQualityLevel.UNKNOWN && networkQuality.rttMs <= 0) return
+
+  val isRemoteWeak = networkQuality.remoteLevel == NetworkQualityLevel.POOR &&
+    networkQuality.localLevel != NetworkQualityLevel.POOR
+
+  val (badgeBg, borderTint, contentTint, icon, titleText) = when (effectiveLevel) {
+    NetworkQualityLevel.POOR -> listOf(
+      BrandDecline.copy(alpha = 0.22f),
+      BrandDecline.copy(alpha = 0.72f),
+      Color(0xFFFF8A80),
+      Icons.Rounded.Warning,
+      if (isRemoteWeak) strings.extra.netQualityRemoteWeak else strings.extra.netQualityWeakAudioPriority,
+    )
+    NetworkQualityLevel.FAIR -> listOf(
+      StatusWarningBg.copy(alpha = 0.90f),
+      StatusWarning.copy(alpha = 0.65f),
+      StatusWarning,
+      Icons.Rounded.SignalCellularAlt,
+      strings.extra.netQualityFair,
+    )
+    NetworkQualityLevel.EXCELLENT -> listOf(
+      BrandCard.copy(alpha = 0.88f),
+      BrandAccept.copy(alpha = 0.45f),
+      BrandAccept,
+      Icons.Rounded.SignalCellularAlt,
+      strings.extra.netQualityExcellent,
+    )
+    NetworkQualityLevel.UNKNOWN -> return
+  }
+
+  val metricSuffix = buildString {
+    if (networkQuality.rttMs > 0) append("${networkQuality.rttMs}ms")
+    if (isVideoActive) {
+      if (isNotEmpty()) append(" · ")
+      append("${networkQuality.activeHeight}p/${networkQuality.activeFps}fps")
+    }
+  }
+
+  Surface(
+    shape = RoundedCornerShape(16.dp),
+    color = badgeBg as Color,
+    border = BorderStroke(1.dp, borderTint as Color),
+    modifier = Modifier.testTag("incall_network_quality_badge"),
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Icon(
+        imageVector = icon as ImageVector,
+        contentDescription = titleText as String,
+        tint = contentTint as Color,
+        modifier = Modifier.size(14.dp),
+      )
+      Text(
+        text = titleText,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Bold,
+        color = contentTint,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      if (metricSuffix.isNotEmpty()) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+          Text(
+            text = metricSuffix,
+            fontFamily = JetBrainsMonoFamily,
+            style = MaterialTheme.typography.labelSmall,
+            color = BrandTextSecondary,
+            maxLines = 1,
+          )
+        }
+      }
     }
   }
 }

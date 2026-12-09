@@ -168,9 +168,12 @@ class LanDiscoveryService(context: Context) {
   }
 
   private fun publishFreshPeers() {
-    _discoveredPeers.value = seenPeers.values
+    val next = seenPeers.values
       .map { it.first }
       .sortedBy { it.displayName }
+    if (_discoveredPeers.value != next) {
+      _discoveredPeers.value = next
+    }
   }
 
   fun stop() {

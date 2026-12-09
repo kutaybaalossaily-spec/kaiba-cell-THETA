@@ -208,6 +208,7 @@ data class CallRosterMember(
 enum class VideoQualityMode {
   AUTO,
   P360,
+  P480,
 }
 
 enum class VideoQuality(
@@ -217,9 +218,37 @@ enum class VideoQuality(
   val fps: Int,
   val maxBitrate: Int,
 ) {
-  AUTO("تلقائي", 640, 480, 30, 0),
-  HIGH_360P("360p", 640, 360, 24, 500000),
-  LOW_240P("240p", 426, 240, 15, 250000),
+  AUTO("240p (تلقائي)", 426, 240, 18, 260_000),
+  HIGH_360P("360p", 640, 360, 22, 500_000),
+  HIGH_480P("480p", 640, 480, 24, 900_000),
+}
+
+enum class NetworkQualityLevel {
+  UNKNOWN,
+  EXCELLENT,
+  FAIR,
+  POOR,
+}
+
+@Immutable
+data class NetworkQualityInfo(
+  val localLevel: NetworkQualityLevel = NetworkQualityLevel.UNKNOWN,
+  val remoteLevel: NetworkQualityLevel = NetworkQualityLevel.UNKNOWN,
+  val rttMs: Int = 0,
+  val packetLossPercent: Double = 0.0,
+  val activeWidth: Int = 426,
+  val activeHeight: Int = 240,
+  val activeFps: Int = 18,
+  val isAudioPrioritized: Boolean = false,
+  val isAutoDowngraded: Boolean = false,
+) {
+  val effectiveLevel: NetworkQualityLevel
+    get() = when {
+      localLevel == NetworkQualityLevel.POOR || remoteLevel == NetworkQualityLevel.POOR -> NetworkQualityLevel.POOR
+      localLevel == NetworkQualityLevel.FAIR || remoteLevel == NetworkQualityLevel.FAIR -> NetworkQualityLevel.FAIR
+      localLevel == NetworkQualityLevel.EXCELLENT || remoteLevel == NetworkQualityLevel.EXCELLENT -> NetworkQualityLevel.EXCELLENT
+      else -> NetworkQualityLevel.UNKNOWN
+    }
 }
 
 @Immutable
@@ -270,6 +299,7 @@ data class CallState(
   val callDurationSeconds: Long = 0L,
   val participants: List<CallParticipant> = emptyList(),
   val activeSpeakerId: String = "",
+  val networkQuality: NetworkQualityInfo = NetworkQualityInfo(),
 )
 
 @Immutable

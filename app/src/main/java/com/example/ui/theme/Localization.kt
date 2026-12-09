@@ -325,6 +325,7 @@ data class ExtraUiStrings(
   val minimizePipDesc: String,
   val videoQualityAutoChip: String,
   val videoQuality360Chip: String,
+  val videoQuality480Chip: String,
   val videoQualityToggleDesc: String,
   val overlayPermTitle: String,
   val overlayPermGrantedDesc: String,
@@ -427,6 +428,14 @@ data class ExtraUiStrings(
   val customTurnPasswordLabel: String,
   val saveTurnSettingsBtn: String,
   val customTurnHint: String,
+  val pauseCameraAudioOnlyBtn: String,
+  val resumeCameraVideoBtn: String,
+  val cameraPausedAudioOnlyHint: String,
+  val netQualityExcellent: String,
+  val netQualityFair: String,
+  val netQualityWeakAudioPriority: String,
+  val netQualityRemoteWeak: String,
+  val netQualityReconnecting: String,
 )
 
 val ArabicStrings = AppStrings(
@@ -477,7 +486,7 @@ val ArabicStrings = AppStrings(
   acceptBtn = "قبول",
   declineDesc = "رفض",
   blockDesc = "حظر",
-  lanPeersTitle = { "الأجهزة المكتشفة على الشبكة المحلية (LAN) ($it)" },
+  lanPeersTitle = { "أجهزة الشبكة المحلية ($it)" },
   autoPairShort = "ربط تلقائي",
   chatsAndSwarmsTitle = { "الدردشات ومجموعات Swarm ($it)" },
   mutedDesc = "مكتوم",
@@ -501,7 +510,7 @@ val ArabicStrings = AppStrings(
   recordingVoiceLabel = { "جاري التسجيل... $it" },
   cancelRecordingDesc = "إلغاء التسجيل",
   stopAndSendVoiceDesc = "إيقاف وإرسال الرسالة الصوتية",
-  messagePlaceholder = { "اكتب رسالتك في $it..." },
+  messagePlaceholder = { "اكتب رسالة إلى $it..." },
   attachFileDesc = "إرفاق ملف أو صورة",
   recordVoiceDesc = "تسجيل رسالة صوتية",
   sendDesc = "إرسال",
@@ -728,9 +737,10 @@ val ArabicStrings = AppStrings(
     downloadingLabel = "جاري التنزيل...",
     tapToDownloadMedia = "اضغط للتنزيل وحفظ الوسائط",
     minimizePipDesc = "تصغير المكالمة (صورة داخل صورة)",
-    videoQualityAutoChip = "تلقائي",
+    videoQualityAutoChip = "240p (تلقائي)",
     videoQuality360Chip = "360p",
-    videoQualityToggleDesc = "تغيير دقة الفيديو بين تلقائي و 360p",
+    videoQuality480Chip = "480p",
+    videoQualityToggleDesc = "تبديل جودة الفيديو (240p تلقائي / 360p / 480p)",
     overlayPermTitle = "الظهور على الشاشة الرئيسية وفوق التطبيقات",
     overlayPermGrantedDesc = "مفعّل — ستظهر نافذة المكالمة الواردة تلقائياً فوق الشاشة الرئيسية والتطبيقات مثل واتساب.",
     overlayPermDeniedDesc = "فعّل الإذن لتظهر نافذة المكالمة الواردة مباشرة على الشاشة الرئيسية وفوق التطبيقات الأخرى مثل واتساب.",
@@ -822,9 +832,9 @@ val ArabicStrings = AppStrings(
     pickBootstrapQrGalleryDesc = "اختيار من المعرض",
     galleryQrInvalidToast = "لم يتم العثور على رمز QR صالح في الصورة",
     customBootstrapConnectedLabel = "متصل بالخادم المخصص",
-    defaultNetworkConnectedLabel = "متصل بالشبكة الافتراضية",
-    lanNearbyBannerText = "متصل بشبكة محلية. هناك أجهزة Kaiba قريبة",
-    lanNearbyTapHint = "محادثة مباشرة بدون إنترنت",
+    defaultNetworkConnectedLabel = "الشبكة الافتراضية متصلة",
+    lanNearbyBannerText = "شبكة محلية • أجهزة قريبة",
+    lanNearbyTapHint = "دردشة مباشرة",
     customTurnSectionTitle = "إعدادات خادم TURN المخصص",
     customTurnUrlLabel = "TURN URL",
     customTurnUrlPlaceholder = "turn:global.relay.metered.ca:80",
@@ -832,6 +842,14 @@ val ArabicStrings = AppStrings(
     customTurnPasswordLabel = "TURN Password",
     saveTurnSettingsBtn = "حفظ إعدادات TURN",
     customTurnHint = "أدخل بياناتك من Metered.ca لضمان عمل المكالمات بين الشبكات المختلفة",
+    pauseCameraAudioOnlyBtn = "إيقاف الكاميرا (صوت فقط)",
+    resumeCameraVideoBtn = "تشغيل الكاميرا",
+    cameraPausedAudioOnlyHint = "تم إيقاف الكاميرا مؤقتاً — المكالمة مستمرة بالصوت فقط",
+    netQualityExcellent = "الشبكة ممتازة",
+    netQualityFair = "اتصال متوسط",
+    netQualityWeakAudioPriority = "شبكة ضعيفة — أولوية للصوت",
+    netQualityRemoteWeak = "شبكة الطرف الآخر ضعيفة",
+    netQualityReconnecting = "جاري إعادة تثبيت المسار...",
   ),
 )
 
@@ -883,7 +901,7 @@ val EnglishStrings = AppStrings(
   acceptBtn = "Accept",
   declineDesc = "Decline",
   blockDesc = "Block",
-  lanPeersTitle = { "Discovered Local Network (LAN) Devices ($it)" },
+  lanPeersTitle = { "Local Network Devices ($it)" },
   autoPairShort = "Auto Pair",
   chatsAndSwarmsTitle = { "Chats & Swarm Groups ($it)" },
   mutedDesc = "Muted",
@@ -1134,9 +1152,10 @@ val EnglishStrings = AppStrings(
     downloadingLabel = "Downloading...",
     tapToDownloadMedia = "Tap to download media",
     minimizePipDesc = "Minimize call (Picture-in-Picture)",
-    videoQualityAutoChip = "Auto",
+    videoQualityAutoChip = "240p (Auto)",
     videoQuality360Chip = "360p",
-    videoQualityToggleDesc = "Toggle video resolution between Auto and 360p",
+    videoQuality480Chip = "480p",
+    videoQualityToggleDesc = "Switch video quality (240p Auto / 360p / 480p)",
     overlayPermTitle = "Appear on Home Screen & Over Apps",
     overlayPermGrantedDesc = "Enabled — incoming calls pop up directly on your Home Screen and over other apps like WhatsApp.",
     overlayPermDeniedDesc = "Grant permission so incoming calls pop up directly on your Home Screen and over other apps like WhatsApp.",
@@ -1227,10 +1246,10 @@ val EnglishStrings = AppStrings(
     bootstrapQrSuccessToast = "Bootstrap server added successfully",
     pickBootstrapQrGalleryDesc = "Choose from Gallery",
     galleryQrInvalidToast = "No valid QR code found in the image",
-    customBootstrapConnectedLabel = "Custom Bootstrap Connected",
-    defaultNetworkConnectedLabel = "Default Mesh Network",
-    lanNearbyBannerText = "Connected to local network. Nearby Kaiba devices found",
-    lanNearbyTapHint = "Direct chat (offline)",
+    customBootstrapConnectedLabel = "Custom Server Connected",
+    defaultNetworkConnectedLabel = "Mesh Network Connected",
+    lanNearbyBannerText = "Local Wi-Fi • Nearby devices",
+    lanNearbyTapHint = "Direct chat",
     customTurnSectionTitle = "Custom TURN Server Settings",
     customTurnUrlLabel = "TURN URL",
     customTurnUrlPlaceholder = "turn:global.relay.metered.ca:80",
@@ -1238,6 +1257,14 @@ val EnglishStrings = AppStrings(
     customTurnPasswordLabel = "TURN Password",
     saveTurnSettingsBtn = "Save TURN Settings",
     customTurnHint = "Enter your Metered.ca credentials to ensure calls work across different networks",
+    pauseCameraAudioOnlyBtn = "Pause Cam (Audio)",
+    resumeCameraVideoBtn = "Resume Video",
+    cameraPausedAudioOnlyHint = "Camera paused — audio-only call active",
+    netQualityExcellent = "Network Excellent",
+    netQualityFair = "Link Fair",
+    netQualityWeakAudioPriority = "Weak Link — Voice Priority",
+    netQualityRemoteWeak = "Peer Network Weak",
+    netQualityReconnecting = "Re-establishing path...",
   ),
 )
 
@@ -1308,8 +1335,136 @@ fun settingsTabLabel(tab: SettingsTab, language: AppLanguage): String = when (la
   }
 }
 
+private val arabicTimeFormatter = ThreadLocal.withInitial {
+  SimpleDateFormat("hh:mm a", Locale("ar"))
+}
+
+private val englishTimeFormatter = ThreadLocal.withInitial {
+  SimpleDateFormat("hh:mm a", Locale.US)
+}
+
 fun formatLocalizedTime(timestampMillis: Long, language: AppLanguage): String {
-  val locale = if (language == AppLanguage.ARABIC) Locale("ar") else Locale.US
-  val sdf = SimpleDateFormat("hh:mm a", locale)
-  return sdf.format(Date(timestampMillis))
+  val sdf = if (language == AppLanguage.ARABIC) arabicTimeFormatter.get() else englishTimeFormatter.get()
+  val formatted = sdf?.format(Date(timestampMillis)).orEmpty()
+  return if (language == AppLanguage.ARABIC) "\u2066$formatted\u2069" else formatted
+}
+
+fun formatAttachmentSize(sizeBytes: Long, isArabic: Boolean): String {
+  if (sizeBytes >= 1024L * 1024L) {
+    val mb = sizeBytes.toDouble() / (1024.0 * 1024.0)
+    val mbFormatted = String.format(Locale.US, "%.1f MB", mb)
+    return if (isArabic) "\u2066$mbFormatted\u2069" else mbFormatted
+  }
+  val kb = (sizeBytes / 1024L).coerceAtLeast(1L)
+  return if (isArabic) "$kb كيلوبايت" else "$kb KB"
+}
+
+private fun detectMediaExtension(fileName: String): String {
+  return fileName.trim().substringAfterLast('.', "").lowercase(Locale.US)
+}
+
+private val AUTO_GENERATED_FILENAME_REGEX = Regex(
+  "^(cam_|vid_|img_|pxl_|screenshot_|recording_|voice_|audio_|file_|doc_|media_)?\\d{6,}.*",
+  RegexOption.IGNORE_CASE,
+)
+
+fun formatAttachmentKindLabel(
+  fileName: String,
+  mimeType: String,
+  isVoiceNote: Boolean,
+  isViewOnce: Boolean,
+  isArabic: Boolean,
+  isOpened: Boolean = false,
+): String {
+  if (isVoiceNote) return if (isArabic) "رسالة صوتية" else "Voice message"
+  if (isViewOnce) {
+    return if (isOpened) {
+      if (isArabic) "تم فتح الصورة" else "Opened"
+    } else {
+      if (isArabic) "صورة للعرض لمرة واحدة" else "View-once photo"
+    }
+  }
+  val mime = mimeType.trim().lowercase(Locale.US)
+  val ext = detectMediaExtension(fileName)
+  return when {
+    mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp") ->
+      if (isArabic) "صورة" else "Photo"
+    mime.startsWith("video/") || ext in setOf("mp4", "mov", "mkv", "webm", "avi", "3gp", "m4v") ->
+      if (isArabic) "فيديو" else "Video"
+    mime.startsWith("audio/") || ext in setOf("mp3", "wav", "m4a", "ogg", "aac", "flac", "opus") ->
+      if (isArabic) "ملف صوتي" else "Audio"
+    mime == "application/pdf" || ext == "pdf" ->
+      if (isArabic) "مستند PDF" else "PDF document"
+    ext in setOf("zip", "rar", "7z", "tar", "gz") ->
+      if (isArabic) "ملف مضغوط" else "Archive"
+    ext in setOf("doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "rtf") ->
+      if (isArabic) "مستند" else "Document"
+    ext == "apk" ->
+      if (isArabic) "حزمة تطبيق" else "App package"
+    else ->
+      if (isArabic) "ملف مرفق" else "Attachment"
+  }
+}
+
+fun formatAttachmentCardTitle(
+  fileName: String,
+  mimeType: String,
+  isArabic: Boolean,
+): String {
+  val mime = mimeType.trim().lowercase(Locale.US)
+  val ext = detectMediaExtension(fileName)
+  val isMediaType = mime.startsWith("image/") ||
+    mime.startsWith("video/") ||
+    mime.startsWith("audio/") ||
+    ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "mp4", "mov", "mkv", "webm", "avi", "3gp", "m4v", "mp3", "wav", "m4a", "ogg", "aac", "flac", "opus")
+  if (isMediaType) {
+    return formatAttachmentKindLabel(
+      fileName = fileName,
+      mimeType = mimeType,
+      isVoiceNote = false,
+      isViewOnce = false,
+      isArabic = isArabic,
+    )
+  }
+  val cleanName = fileName.trim().substringAfterLast('/').trim()
+  val nameWithoutExt = cleanName.substringBeforeLast('.').trim()
+  if (cleanName.isBlank() || AUTO_GENERATED_FILENAME_REGEX.matches(nameWithoutExt) || cleanName.length > 36) {
+    return formatAttachmentKindLabel(
+      fileName = cleanName,
+      mimeType = mimeType,
+      isVoiceNote = false,
+      isViewOnce = false,
+      isArabic = isArabic,
+    )
+  }
+  return if (isArabic) "\u2066$cleanName\u2069" else cleanName
+}
+
+fun formatCleanConversationPreview(rawPreview: String, isArabic: Boolean): String {
+  val trimmed = rawPreview.trim()
+  if (trimmed.isEmpty() || trimmed == "..." || trimmed == "..") return ""
+  val extractedAttachmentName = when {
+    trimmed.startsWith("مرفق:") -> trimmed.removePrefix("مرفق:").trim()
+    trimmed.startsWith("Attachment:", ignoreCase = true) -> trimmed.substringAfter(':').trim()
+    else -> null
+  }
+  if (extractedAttachmentName != null) {
+    return formatAttachmentKindLabel(
+      fileName = extractedAttachmentName,
+      mimeType = "",
+      isVoiceNote = false,
+      isViewOnce = false,
+      isArabic = isArabic,
+    )
+  }
+  if (!trimmed.contains(' ') && AUTO_GENERATED_FILENAME_REGEX.matches(trimmed)) {
+    return formatAttachmentKindLabel(
+      fileName = trimmed,
+      mimeType = "",
+      isVoiceNote = false,
+      isViewOnce = false,
+      isArabic = isArabic,
+    )
+  }
+  return trimmed
 }

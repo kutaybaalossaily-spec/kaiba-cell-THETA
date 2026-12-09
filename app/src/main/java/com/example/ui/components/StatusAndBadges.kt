@@ -71,15 +71,6 @@ fun PresenceDot(
   modifier: Modifier = Modifier,
 ) {
   val colors = MirsalTheme.colors
-  var visible by remember { mutableStateOf(false) }
-  LaunchedEffect(Unit) {
-    visible = true
-  }
-  val fadeAlpha by animateFloatAsState(
-    targetValue = if (visible) 1f else 0f,
-    animationSpec = tween(durationMillis = 320),
-    label = "presence_dot_fade_in",
-  )
   val targetColor = when (presence) {
     PresenceStatus.ONLINE -> colors.statusConnected
     PresenceStatus.BUSY -> colors.statusWarning
@@ -87,13 +78,12 @@ fun PresenceDot(
   }
   val animatedColor by animateColorAsState(
     targetValue = targetColor,
-    animationSpec = tween(durationMillis = 280),
+    animationSpec = tween(durationMillis = 220),
     label = "presence_dot_color",
   )
   Box(
     modifier = modifier
       .size(size)
-      .alpha(fadeAlpha)
       .clip(CircleShape)
       .background(animatedColor)
       .border(1.5.dp, borderColor, CircleShape)

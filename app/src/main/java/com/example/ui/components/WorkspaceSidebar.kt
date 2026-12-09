@@ -85,6 +85,7 @@ import com.example.model.PresenceStatus
 import com.example.model.SignalingListenerStatus
 import com.example.ui.theme.LocalStrings
 import com.example.ui.theme.MirsalTheme
+import com.example.ui.theme.formatCleanConversationPreview
 import com.example.ui.theme.formatLocalizedTime
 import com.example.ui.theme.listenerStatusLabel
 
@@ -149,161 +150,35 @@ fun WorkspaceSidebar(
       .fillMaxHeight()
       .background(colors.surface),
   ) {
-    // Top LAN Discovery Banner (visible when on Wi-Fi / Hotspot and nearby Kaiba devices are found)
-    AnimatedVisibility(
-      visible = showLanBanner,
-      enter = expandVertically() + fadeIn(),
-      exit = shrinkVertically() + fadeOut(),
-    ) {
-      Surface(
-        color = colors.statusConnectedBg,
-        border = BorderStroke(1.dp, colors.statusConnected.copy(alpha = 0.55f)),
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 10.dp, vertical = 4.dp),
-      ) {
-        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .heightIn(min = 48.dp)
-              .clip(RoundedCornerShape(10.dp))
-              .clickable { lanPeersExpanded = !lanPeersExpanded }
-              .padding(horizontal = 4.dp, vertical = 4.dp)
-              .testTag("lan_peers_dropdown_toggle"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Surface(
-              shape = CircleShape,
-              color = colors.statusConnected.copy(alpha = 0.16f),
-              modifier = Modifier.size(34.dp),
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  imageVector = Icons.Rounded.Wifi,
-                  contentDescription = null,
-                  tint = colors.statusConnected,
-                  modifier = Modifier.size(18.dp),
-                )
-              }
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text(
-                text = strings.extra.lanNearbyBannerText,
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.statusConnected,
-                fontWeight = FontWeight.Bold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-              Text(
-                text = strings.lanPeersTitle(uiState.lanDiscoveredPeers.size),
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-            Surface(
-              shape = CircleShape,
-              color = colors.statusConnected,
-            ) {
-              Text(
-                text = uiState.lanDiscoveredPeers.size.toString(),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = colors.onAccent,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-              )
-            }
-            Icon(
-              imageVector = if (lanPeersExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-              contentDescription = strings.extra.lanNearbyBannerText,
-              tint = colors.statusConnected,
-            )
-          }
-
-          AnimatedVisibility(
-            visible = lanPeersExpanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-          ) {
-            Column(
-              modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
-              verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              uiState.lanDiscoveredPeers.forEach { peer ->
-                key(peer.peerId) {
-                  Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = colors.card.copy(alpha = 0.95f),
-                    border = BorderStroke(1.dp, colors.border),
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(min = 48.dp)
-                      .clip(RoundedCornerShape(12.dp))
-                      .clickable {
-                        lanPeersExpanded = false
-                        onCallLanPeer(peer)
-                      }
-                      .testTag("lan_peer_item_${peer.peerId}"),
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                      PeerAvatar(
-                        title = peer.displayName,
-                        seed = peer.peerId,
-                        avatarBase64 = avatarByPeerId[peer.peerId.lowercase()],
-                        presence = PresenceStatus.ONLINE,
-                        size = 38.dp,
-                        borderColor = colors.card,
-                      )
-                      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                          text = peer.displayName,
-                          style = MaterialTheme.typography.titleSmall,
-                          color = colors.textPrimary,
-                          fontWeight = FontWeight.SemiBold,
-                          maxLines = 1,
-                          overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                          text = "${peer.lastKnownLanIp.orEmpty()}:${peer.lanWsPort}",
-                          style = MaterialTheme.typography.labelSmall,
-                          color = colors.textSecondary,
-                          maxLines = 1,
-                          overflow = TextOverflow.Ellipsis,
-                        )
-                      }
-                      Text(
-                        text = strings.extra.lanNearbyTapHint,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.statusConnected,
-                        fontWeight = FontWeight.Bold,
-                      )
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Network Status Bar (shows Custom Bootstrap in purple when connected to a custom server)
+    // Unified Compact Network & LAN Status Strip
     val isCustomBootstrapConnected =
       uiState.signaling.customBootstrapUrl.isNotBlank() && uiState.signaling.isWsConnected
+    val customHostLabel = remember(uiState.signaling.customBootstrapUrl) {
+      uiState.signaling.customBootstrapUrl
+        .removePrefix("wss://")
+        .removePrefix("ws://")
+        .substringBefore('/')
+        .take(26)
+    }
     val (netBarFg, netBarBg, netBarText) = when {
       isCustomBootstrapConnected -> Triple(
         colors.accentLavender,
         colors.accentLavenderSurface,
-        "${strings.extra.customBootstrapConnectedLabel} • ${uiState.signaling.customBootstrapUrl}",
+        if (customHostLabel.isNotBlank()) {
+          "${strings.extra.customBootstrapConnectedLabel} • \u2066$customHostLabel\u2069"
+        } else {
+          strings.extra.customBootstrapConnectedLabel
+        },
+      )
+      showLanBanner && uiState.signaling.listenerStatus == SignalingListenerStatus.CONNECTED -> Triple(
+        colors.statusConnected,
+        colors.statusConnectedBg,
+        "${strings.extra.defaultNetworkConnectedLabel} • ${strings.lanPeersTitle(uiState.lanDiscoveredPeers.size)}",
+      )
+      showLanBanner -> Triple(
+        colors.statusConnected,
+        colors.statusConnectedBg,
+        strings.lanPeersTitle(uiState.lanDiscoveredPeers.size),
       )
       uiState.signaling.listenerStatus == SignalingListenerStatus.CONNECTED -> Triple(
         colors.statusConnected,
@@ -321,37 +196,141 @@ fun WorkspaceSidebar(
         listenerStatusLabel(uiState.signaling.listenerStatus, uiState.appLanguage),
       )
     }
+
     Surface(
       color = netBarBg,
-      border = BorderStroke(1.dp, netBarFg.copy(alpha = 0.45f)),
-      shape = RoundedCornerShape(10.dp),
+      border = BorderStroke(1.dp, netBarFg.copy(alpha = 0.42f)),
+      shape = RoundedCornerShape(12.dp),
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 10.dp, vertical = 3.dp)
+        .padding(horizontal = 12.dp, vertical = 6.dp)
         .testTag("main_network_status_bar"),
     ) {
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.Hub,
-          contentDescription = null,
-          tint = netBarFg,
-          modifier = Modifier.size(14.dp),
-        )
-        Text(
-          text = netBarText,
-          style = MaterialTheme.typography.labelSmall,
-          fontWeight = FontWeight.Bold,
-          color = netBarFg,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f),
-        )
+      Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .then(
+              if (showLanBanner) {
+                Modifier
+                  .heightIn(min = 48.dp)
+                  .clip(RoundedCornerShape(12.dp))
+                  .clickable { lanPeersExpanded = !lanPeersExpanded }
+                  .testTag("lan_peers_dropdown_toggle")
+              } else {
+                Modifier.heightIn(min = 34.dp)
+              },
+            )
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            imageVector = if (showLanBanner) Icons.Rounded.Wifi else Icons.Rounded.Hub,
+            contentDescription = null,
+            tint = netBarFg,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = netBarText,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = netBarFg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+          )
+          if (showLanBanner) {
+            Surface(
+              shape = CircleShape,
+              color = colors.statusConnected,
+            ) {
+              Text(
+                text = uiState.lanDiscoveredPeers.size.toString(),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = colors.onAccent,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+              )
+            }
+            Icon(
+              imageVector = if (lanPeersExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+              contentDescription = strings.extra.lanNearbyBannerText,
+              tint = netBarFg,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+        }
+
+        AnimatedVisibility(
+          visible = showLanBanner && lanPeersExpanded,
+          enter = expandVertically() + fadeIn(),
+          exit = shrinkVertically() + fadeOut(),
+        ) {
+          Column(
+            modifier = Modifier
+              .padding(horizontal = 10.dp)
+              .padding(bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            uiState.lanDiscoveredPeers.forEach { peer ->
+              key(peer.peerId) {
+                Surface(
+                  shape = RoundedCornerShape(12.dp),
+                  color = colors.card.copy(alpha = 0.96f),
+                  border = BorderStroke(1.dp, colors.border),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                      lanPeersExpanded = false
+                      onCallLanPeer(peer)
+                    }
+                    .testTag("lan_peer_item_${peer.peerId}"),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    PeerAvatar(
+                      title = peer.displayName,
+                      seed = peer.peerId,
+                      avatarBase64 = avatarByPeerId[peer.peerId.lowercase()],
+                      presence = PresenceStatus.ONLINE,
+                      size = 36.dp,
+                      borderColor = colors.card,
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                      Text(
+                        text = peer.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      Text(
+                        text = "\u2066${peer.lastKnownLanIp.orEmpty()}:${peer.lanWsPort}\u2069",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                    Text(
+                      text = strings.extra.lanNearbyTapHint,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = colors.statusConnected,
+                      fontWeight = FontWeight.Bold,
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
 
@@ -370,7 +349,7 @@ fun WorkspaceSidebar(
         Row(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           PeerAvatar(
             title = uiState.displayName.ifBlank { strings.defaultUserName },
@@ -378,7 +357,7 @@ fun WorkspaceSidebar(
             imageUri = uiState.profileImageUri,
             presence = uiState.presence,
             isGroup = false,
-            size = 40.dp,
+            size = 44.dp,
             borderColor = colors.card,
             modifier = Modifier
               .clip(CircleShape)
@@ -386,35 +365,36 @@ fun WorkspaceSidebar(
               .testTag("profile_avatar_presence"),
           )
 
-          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = uiState.displayName.ifBlank { strings.defaultUserName },
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = colors.textPrimary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
             Row(
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(5.dp),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              Text(
-                text = uiState.displayName.ifBlank { strings.defaultUserName },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+              PresenceChip(
+                presence = uiState.presence,
+                language = uiState.appLanguage,
+                onClick = onCyclePresence,
               )
               if (uiState.alias.isNotBlank()) {
                 Text(
-                  text = "@${uiState.alias}",
+                  text = "\u2066@${uiState.alias}\u2069",
                   style = MaterialTheme.typography.labelSmall,
-                  color = colors.accentLavender,
+                  color = colors.accentSky,
+                  fontWeight = FontWeight.Medium,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
                 )
               }
             }
-            PresenceChip(
-              presence = uiState.presence,
-              language = uiState.appLanguage,
-              onClick = onCyclePresence,
-            )
           }
 
           Row(verticalAlignment = Alignment.CenterVertically) {
@@ -659,11 +639,11 @@ fun WorkspaceSidebar(
 
     HorizontalDivider(color = colors.divider)
 
-    // Compact Scrollable Workspace List
+    // Scrollable Workspace List
     LazyColumn(
       modifier = Modifier.weight(1f).fillMaxWidth(),
-      contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-      verticalArrangement = Arrangement.spacedBy(6.dp),
+      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       if (uiState.pendingRequests.isNotEmpty()) {
         item(key = "pending_header", contentType = "pending_header") {
@@ -735,7 +715,7 @@ fun WorkspaceSidebar(
           text = strings.chatsAndSwarmsTitle(filteredConversations.size),
           style = MaterialTheme.typography.labelLarge,
           color = colors.textSecondary,
-          modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+          modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
         )
       }
 
@@ -755,13 +735,14 @@ fun WorkspaceSidebar(
             }
           } else null
         }
+        val onRowClick = remember(conv.id) { { onSelectConversation(conv.id) } }
         ConversationRowItem(
           conversation = conv,
           avatarBase64 = if (conv.type == ConversationType.SWARM_GROUP) null else avatarByPeerId[conv.peerId.lowercase()],
           language = uiState.appLanguage,
           isSelected = conv.id == uiState.activeConversationId,
           typingHint = typingHint,
-          onClick = { onSelectConversation(conv.id) },
+          onClick = onRowClick,
         )
       }
 
@@ -905,22 +886,27 @@ private fun ConversationRowItem(
   val formattedTime = remember(conversation.lastTimestampMillis, language) {
     formatLocalizedTime(conversation.lastTimestampMillis, language)
   }
+  val cleanPreview = remember(conversation.lastMessagePreview, strings.isArabic, isGroup, conversation.members.size) {
+    formatCleanConversationPreview(conversation.lastMessagePreview, strings.isArabic).ifBlank {
+      if (isGroup) strings.swarmMembersCount(conversation.members.size) else strings.encryptedDirectSubtitle
+    }
+  }
 
   Surface(
-    shape = RoundedCornerShape(12.dp),
+    shape = RoundedCornerShape(14.dp),
     color = if (isSelected) colors.cardElevated else colors.card,
-    border = BorderStroke(1.dp, if (isSelected) colors.accentTeal.copy(alpha = 0.7f) else colors.border),
+    border = BorderStroke(1.dp, if (isSelected) colors.accentTeal.copy(alpha = 0.72f) else colors.border),
     shadowElevation = if (colors.isDark) 0.dp else 1.dp,
     modifier = Modifier
       .fillMaxWidth()
-      .clip(RoundedCornerShape(12.dp))
+      .clip(RoundedCornerShape(14.dp))
       .clickable(onClick = onClick)
       .testTag("conv_item_${conversation.id}"),
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       PeerAvatar(
         title = conversation.title,
@@ -928,16 +914,16 @@ private fun ConversationRowItem(
         avatarBase64 = if (isGroup) null else avatarBase64,
         presence = if (isGroup) null else conversation.presence,
         isGroup = isGroup,
-        size = 42.dp,
+        size = 44.dp,
         showPresenceDot = !isGroup,
         borderColor = if (isSelected) colors.cardElevated else colors.card,
         presenceDotTestTag = if (isGroup) null else "conv_status_dot_${conversation.id}",
       )
 
-      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Row(
@@ -952,6 +938,7 @@ private fun ConversationRowItem(
               color = colors.textPrimary,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
             )
             if (conversation.isMuted) {
               Icon(
@@ -966,18 +953,19 @@ private fun ConversationRowItem(
             text = formattedTime,
             style = MaterialTheme.typography.labelSmall,
             color = if (conversation.unreadCount > 0) colors.accentTeal else colors.textSecondary,
+            fontWeight = if (conversation.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
           )
         }
 
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = typingHint ?: conversation.lastMessagePreview.ifBlank {
-              if (isGroup) strings.swarmMembersCount(conversation.members.size) else strings.encryptedDirectSubtitle
-            },
+            text = typingHint ?: cleanPreview,
             style = MaterialTheme.typography.bodySmall,
             color = if (typingHint != null) colors.accentTeal else colors.textSecondary,
             fontWeight = if (typingHint != null) FontWeight.SemiBold else FontWeight.Normal,
@@ -985,33 +973,44 @@ private fun ConversationRowItem(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
           )
-          if (conversation.unreadCount > 0) {
-            Surface(
-              shape = CircleShape,
-              color = colors.unreadBadgeBg,
-              modifier = Modifier.padding(start = 8.dp),
-            ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            if (!isGroup) {
               Text(
-                text = conversation.unreadCount.toString(),
+                text = if (isOnline) strings.extra.onlineShortLabel else strings.extra.offlineShortLabel,
                 style = MaterialTheme.typography.labelSmall,
-                color = colors.unreadBadgeText,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                color = if (isOnline) colors.statusConnected else colors.textMuted,
+                fontWeight = if (isOnline) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                softWrap = false,
+              )
+            } else {
+              Text(
+                text = strings.membersShortCount(conversation.members.size),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.accentLavender,
+                maxLines = 1,
+                softWrap = false,
               )
             }
-          } else if (!isGroup) {
-            Text(
-              text = if (isOnline) strings.extra.onlineShortLabel else strings.extra.offlineShortLabel,
-              style = MaterialTheme.typography.labelSmall,
-              color = if (isOnline) colors.statusConnected else colors.textMuted,
-              fontWeight = FontWeight.Medium,
-            )
-          } else {
-            Text(
-              text = strings.membersShortCount(conversation.members.size),
-              style = MaterialTheme.typography.labelSmall,
-              color = colors.accentLavender,
-            )
+            if (conversation.unreadCount > 0) {
+              Surface(
+                shape = CircleShape,
+                color = colors.unreadBadgeBg,
+              ) {
+                Text(
+                  text = conversation.unreadCount.toString(),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = colors.unreadBadgeText,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  softWrap = false,
+                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+              }
+            }
           }
         }
       }

@@ -198,7 +198,7 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
-    audioCleanupHandler.removeCallbacks(delayedAudioCleanupRunnable)
+    audioCleanupHandler.removeCallbacksAndMessages(null)
     if (!isChangingConfigurations) {
       val engine = KaibaCellEngine.getInstance(applicationContext)
       if (!engine.webRtcEngine.isCallActive) {

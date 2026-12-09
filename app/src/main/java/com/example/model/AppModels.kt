@@ -56,6 +56,7 @@ enum class AppThemeMode(val arabicLabel: String, val englishLabel: String) {
 }
 
 enum class MessageDeliveryState(val symbol: String, val rank: Int) {
+  FAILED("!", -1),
   PENDING("⏳", 0),
   SENDING("⏳", 0),
   SENT("✓", 1),

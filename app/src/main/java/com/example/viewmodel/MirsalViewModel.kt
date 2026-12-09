@@ -7,6 +7,7 @@ import com.example.model.AppLanguage
 import com.example.model.AppThemeMode
 import com.example.model.AttachmentInfo
 import com.example.model.ChatMessage
+import com.example.model.ConversationThread
 import com.example.model.DecentralizedPeer
 import com.example.model.IceServerSettings
 import com.example.model.MirsalUiState
@@ -29,6 +30,9 @@ class MirsalViewModel(application: Application) : AndroidViewModel(application) 
 
   val uiState: StateFlow<MirsalUiState>
     get() = engine.uiState
+
+  val conversationsFromDb: StateFlow<List<ConversationThread>>
+    get() = engine.conversationsFromDb
 
   fun setAppLanguage(language: AppLanguage) = engine.setAppLanguage(language)
 

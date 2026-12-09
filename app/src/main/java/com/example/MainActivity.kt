@@ -333,6 +333,7 @@ fun MirsalAppRoot(
   viewModel: MirsalViewModel = viewModel(),
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  val dbConversations by viewModel.conversationsFromDb.collectAsStateWithLifecycle()
   val context = LocalContext.current
   val view = LocalView.current
   val scope = rememberCoroutineScope()
@@ -717,6 +718,7 @@ fun MirsalAppRoot(
         } else {
           CommunicationRoomScreen(
             uiState = uiState,
+            dbConversations = dbConversations,
             webRtcEngine = viewModel.webRtcEngine,
             onCyclePresence = viewModel::cyclePresence,
             onOpenAddContact = { viewModel.setShowAddContactModal(true) },

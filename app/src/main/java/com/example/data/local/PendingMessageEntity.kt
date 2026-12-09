@@ -26,10 +26,12 @@ data class PendingMessageEntity(
   val durationSeconds: Long = 0L,
   val isViewOnce: Boolean = false,
   val status: String = STATUS_PENDING,
+  val retryCount: Int = 0,
 ) {
   companion object {
     const val STATUS_PENDING = "PENDING"
     const val STATUS_SENDING = "SENDING"
     const val STATUS_SENT = "SENT"
+    const val STATUS_FAILED = "FAILED"
   }
 }

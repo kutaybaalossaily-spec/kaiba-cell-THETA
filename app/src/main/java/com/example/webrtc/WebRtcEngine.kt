@@ -41,6 +41,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -81,8 +82,10 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -315,6 +318,21 @@ internal object InboundPayloadSanitizer {
   }
 }
 
+internal suspend fun awaitDataChannelBufferBelowThreshold(
+  isChannelOpen: () -> Boolean,
+  bufferedAmountProvider: () -> Long,
+  thresholdBytes: Long = 1L * 1024L * 1024L,
+  pollDelayMs: Long = 25L,
+): Boolean {
+  while (currentCoroutineContext().isActive) {
+    if (!isChannelOpen()) return false
+    val buffered = bufferedAmountProvider()
+    if (buffered <= thresholdBytes) return true
+    delay(pollDelayMs)
+  }
+  return false
+}
+
 private class PeerSessionSlot(val peerKey: String) {
   var peerConnection: PeerConnection? = null
   var dataChannel: DataChannel? = null
@@ -480,6 +498,10 @@ class WebRtcEngine(context: Context) {
     private const val MAX_INCOMING_FILE_BUFFERS = 32
     private const val MAX_TRACKED_FILE_IDS = 512
     private const val MAX_DATA_CHANNEL_MESSAGE_BYTES = 4 * 1024 * 1024
+    internal const val FILE_CHUNK_SIZE_BYTES = 16 * 1024
+    internal const val MAX_BUFFERED_AMOUNT_BYTES = 1L * 1024L * 1024L
+    internal const val BUFFER_POLL_DELAY_MS = 25L
+    internal const val FILE_SEND_TIMEOUT_MS = 60_000L
 
     internal val FREE_TURN_SERVERS: List<TurnServerCandidate> = SmartTurnSelector.FREE_TURN_SERVERS
 
@@ -1847,6 +1869,149 @@ class WebRtcEngine(context: Context) {
       .filter { runCatching { it.state() == DataChannel.State.OPEN }.getOrDefault(false) }
   }
 
+  private fun resolveTargetDataChannels(targetPeerKey: String?): List<DataChannel> = synchronized(sessionLock) {
+    if (!targetPeerKey.isNullOrBlank()) {
+      val slot = findBestSlot(targetPeerKey)
+      val dc = slot?.dataChannel
+      if (dc != null && runCatching { dc.state() == DataChannel.State.OPEN }.getOrDefault(false)) {
+        listOf(dc)
+      } else {
+        emptyList()
+      }
+    } else {
+      peerSessions.values.mapNotNull { it.dataChannel }
+        .filter { runCatching { it.state() == DataChannel.State.OPEN }.getOrDefault(false) }
+    }
+  }
+
+  fun isDataChannelOpenForTarget(targetPeerKey: String? = null): Boolean =
+    resolveTargetDataChannels(targetPeerKey).isNotEmpty()
+
+  private fun openAttachmentInputStream(pathOrUri: String): InputStream? {
+    val clean = pathOrUri.trim()
+    if (clean.isBlank()) return null
+    return runCatching {
+      if (clean.startsWith("content://") || clean.startsWith("file://")) {
+        appContext.contentResolver.openInputStream(Uri.parse(clean))
+      } else {
+        val file = File(clean)
+        if (file.exists() && file.isFile && file.length() > 0L) file.inputStream() else null
+      }
+    }.getOrNull()
+  }
+
+  private fun resolveAttachmentSizeBytes(pathOrUri: String, declaredSizeBytes: Long): Long {
+    val clean = pathOrUri.trim()
+    if (clean.isBlank()) return declaredSizeBytes
+    if (!clean.startsWith("content://") && !clean.startsWith("file://")) {
+      val file = File(clean)
+      if (file.exists() && file.isFile && file.length() > 0L) {
+        return file.length()
+      }
+    } else if (declaredSizeBytes <= 0L) {
+      runCatching {
+        appContext.contentResolver.openAssetFileDescriptor(Uri.parse(clean), "r")?.use { afd ->
+          if (afd.length > 0L) return afd.length
+        }
+      }
+    }
+    return declaredSizeBytes
+  }
+
+  private suspend fun sendPayloadWithBackpressureRetry(
+    dc: DataChannel,
+    payloadBytes: ByteArray,
+  ): Boolean {
+    var attempts = 0
+    while (currentCoroutineContext().isActive && attempts < 200) {
+      val ready = awaitDataChannelBufferBelowThreshold(
+        isChannelOpen = { runCatching { dc.state() == DataChannel.State.OPEN }.getOrDefault(false) },
+        bufferedAmountProvider = { runCatching { dc.bufferedAmount() }.getOrDefault(Long.MAX_VALUE) },
+        thresholdBytes = MAX_BUFFERED_AMOUNT_BYTES,
+        pollDelayMs = BUFFER_POLL_DELAY_MS,
+      )
+      if (!ready) return false
+      val sent = runCatching {
+        dc.send(DataChannel.Buffer(ByteBuffer.wrap(payloadBytes), false))
+      }.getOrDefault(false)
+      if (sent) return true
+      delay(BUFFER_POLL_DELAY_MS)
+      attempts++
+    }
+    return false
+  }
+
+  private suspend fun streamChunksOverDataChannels(
+    inputStream: InputStream,
+    targetChannels: List<DataChannel>,
+    messageId: String,
+    conversationId: String,
+    senderId: String,
+    senderName: String,
+    fileId: String,
+    fileName: String,
+    mimeType: String,
+    totalSizeBytes: Long,
+    isVoiceNote: Boolean,
+    durationSeconds: Long,
+    timestampMillis: Long,
+    isViewOnce: Boolean,
+  ): Boolean {
+    if (totalSizeBytes <= 0L || totalSizeBytes > InboundPayloadSanitizer.MAX_FILE_BYTES) {
+      return false
+    }
+    var chunkBuf: ByteArray? = ByteArray(FILE_CHUNK_SIZE_BYTES)
+    try {
+      val readBuffer = chunkBuf!!
+      val totalChunks = ((totalSizeBytes + FILE_CHUNK_SIZE_BYTES - 1L) / FILE_CHUNK_SIZE_BYTES)
+        .toInt()
+        .coerceIn(1, MAX_FILE_CHUNKS)
+      for (index in 0 until totalChunks) {
+        if (!currentCoroutineContext().isActive) return false
+        var offset = 0
+        while (offset < FILE_CHUNK_SIZE_BYTES) {
+          val read = inputStream.read(readBuffer, offset, FILE_CHUNK_SIZE_BYTES - offset)
+          if (read <= 0) break
+          offset += read
+        }
+        if (offset <= 0 && index > 0) break
+        val slice = if (offset == FILE_CHUNK_SIZE_BYTES) readBuffer else readBuffer.copyOf(offset)
+        val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+        val chunkJson = JSONObject().apply {
+          put("kind", "file_chunk")
+          put("messageId", messageId)
+          put("conversationId", conversationId)
+          put("senderId", senderId)
+          put("senderName", senderName)
+          put("fileId", fileId)
+          put("fileName", fileName)
+          put("mimeType", mimeType)
+          put("sizeBytes", totalSizeBytes)
+          put("isVoiceNote", isVoiceNote)
+          put("durationSeconds", durationSeconds)
+          put("ts", timestampMillis)
+          put("chunkIndex", index)
+          put("totalChunks", totalChunks)
+          put("data", b64)
+          if (isViewOnce) put("isViewOnce", true)
+        }
+        val payloadBytes = chunkJson.toString().toByteArray(Charsets.UTF_8)
+        var sentAny = false
+        for (dc in targetChannels) {
+          if (sendPayloadWithBackpressureRetry(dc, payloadBytes)) {
+            sentAny = true
+          }
+        }
+        if (!sentAny) return false
+      }
+      return true
+    } finally {
+      chunkBuf?.fill(0)
+      chunkBuf = null
+      runCatching { inputStream.close() }
+    }
+  }
+
   fun sendChatMessage(
     id: String,
     conversationId: String,
@@ -1874,14 +2039,64 @@ class WebRtcEngine(context: Context) {
       if (!replyToPreview.isNullOrBlank()) put("replyToPreview", replyToPreview)
     }
     return if (!targetPeerKey.isNullOrBlank()) {
-      val slot = peerSessions[normalizePeerKey(targetPeerKey)] ?: peerSessions[targetPeerKey]
+      val slot = findBestSlot(targetPeerKey)
       sendControlMessageToSlotBoolean(slot, payload)
     } else {
       broadcastControlMessageBoolean(payload)
     }
   }
 
-  fun sendFileOverDataChannel(
+  suspend fun sendFileOverDataChannel(
+    messageId: String,
+    conversationId: String,
+    senderId: String,
+    senderName: String,
+    fileId: String,
+    fileName: String,
+    mimeType: String,
+    sizeBytes: Long,
+    localPathOrUri: String,
+    isVoiceNote: Boolean,
+    durationSeconds: Long,
+    timestampMillis: Long,
+    targetPeerKey: String? = null,
+    isViewOnce: Boolean = false,
+    timeoutMs: Long = FILE_SEND_TIMEOUT_MS,
+  ): Boolean = withContext(Dispatchers.IO) {
+    val targetChannels = resolveTargetDataChannels(targetPeerKey)
+    if (targetChannels.isEmpty()) {
+      Log.w("WebRtcEngine", "sendFileOverDataChannel aborted: DataChannel is not OPEN for target=$targetPeerKey")
+      return@withContext false
+    }
+    val resolvedSize = resolveAttachmentSizeBytes(localPathOrUri, sizeBytes)
+    if (resolvedSize <= 0L || resolvedSize > InboundPayloadSanitizer.MAX_FILE_BYTES) {
+      return@withContext false
+    }
+    val completed = withTimeoutOrNull(timeoutMs) {
+      val stream = openAttachmentInputStream(localPathOrUri) ?: return@withTimeoutOrNull false
+      stream.use { input ->
+        streamChunksOverDataChannels(
+          inputStream = input,
+          targetChannels = targetChannels,
+          messageId = messageId,
+          conversationId = conversationId,
+          senderId = senderId,
+          senderName = senderName,
+          fileId = fileId,
+          fileName = fileName,
+          mimeType = mimeType,
+          totalSizeBytes = resolvedSize,
+          isVoiceNote = isVoiceNote,
+          durationSeconds = durationSeconds,
+          timestampMillis = timestampMillis,
+          isViewOnce = isViewOnce,
+        )
+      }
+    }
+    completed == true
+  }
+
+  suspend fun sendFileOverDataChannel(
     messageId: String,
     conversationId: String,
     senderId: String,
@@ -1895,48 +2110,33 @@ class WebRtcEngine(context: Context) {
     timestampMillis: Long,
     targetPeerKey: String? = null,
     isViewOnce: Boolean = false,
-  ): Boolean {
-    val targetSlot = if (!targetPeerKey.isNullOrBlank()) {
-      val slot = peerSessions[normalizePeerKey(targetPeerKey)] ?: peerSessions[targetPeerKey]
-      if (slot?.dataChannel?.state() != DataChannel.State.OPEN) return false
-      slot
-    } else {
-      if (openDataChannels().isEmpty()) return false
-      null
+    timeoutMs: Long = FILE_SEND_TIMEOUT_MS,
+  ): Boolean = withContext(Dispatchers.IO) {
+    val targetChannels = resolveTargetDataChannels(targetPeerKey)
+    if (targetChannels.isEmpty() || bytes.isEmpty()) {
+      return@withContext false
     }
-
-    val chunkSize = 16 * 1024
-    val totalChunks = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
-    for (index in 0 until totalChunks) {
-      val start = index * chunkSize
-      val end = minOf(start + chunkSize, bytes.size)
-      val slice = if (bytes.isEmpty()) ByteArray(0) else bytes.copyOfRange(start, end)
-      val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
-      val chunkJson = JSONObject().apply {
-        put("kind", "file_chunk")
-        put("messageId", messageId)
-        put("conversationId", conversationId)
-        put("senderId", senderId)
-        put("senderName", senderName)
-        put("fileId", fileId)
-        put("fileName", fileName)
-        put("mimeType", mimeType)
-        put("isVoiceNote", isVoiceNote)
-        put("durationSeconds", durationSeconds)
-        put("ts", timestampMillis)
-        put("chunkIndex", index)
-        put("totalChunks", totalChunks)
-        put("data", b64)
-        if (isViewOnce) put("isViewOnce", true)
+    val completed = withTimeoutOrNull(timeoutMs) {
+      ByteArrayInputStream(bytes).use { input ->
+        streamChunksOverDataChannels(
+          inputStream = input,
+          targetChannels = targetChannels,
+          messageId = messageId,
+          conversationId = conversationId,
+          senderId = senderId,
+          senderName = senderName,
+          fileId = fileId,
+          fileName = fileName,
+          mimeType = mimeType,
+          totalSizeBytes = bytes.size.toLong(),
+          isVoiceNote = isVoiceNote,
+          durationSeconds = durationSeconds,
+          timestampMillis = timestampMillis,
+          isViewOnce = isViewOnce,
+        )
       }
-      val sent = if (targetSlot != null) {
-        sendControlMessageToSlotBoolean(targetSlot, chunkJson)
-      } else {
-        broadcastControlMessageBoolean(chunkJson)
-      }
-      if (!sent) return false
     }
-    return true
+    completed == true
   }
 
   fun sendFileMetadataOffer(
@@ -1970,7 +2170,7 @@ class WebRtcEngine(context: Context) {
       if (isViewOnce) put("isViewOnce", true)
     }
     return if (!targetPeerKey.isNullOrBlank()) {
-      val slot = peerSessions[normalizePeerKey(targetPeerKey)] ?: peerSessions[targetPeerKey]
+      val slot = findBestSlot(targetPeerKey)
       sendControlMessageToSlotBoolean(slot, metaJson)
     } else {
       broadcastControlMessageBoolean(metaJson)

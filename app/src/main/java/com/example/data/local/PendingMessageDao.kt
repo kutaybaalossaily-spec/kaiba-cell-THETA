@@ -22,6 +22,20 @@ interface PendingMessageDao {
   )
   suspend fun getPendingMessages(): List<PendingMessageEntity>
 
+  @Query(
+    "SELECT * FROM pending_outgoing_messages " +
+      "WHERE status IN ('PENDING', 'SENDING') AND isAttachment = 0 " +
+      "ORDER BY timestampMillis ASC"
+  )
+  suspend fun getPendingTextMessages(): List<PendingMessageEntity>
+
+  @Query(
+    "SELECT * FROM pending_outgoing_messages " +
+      "WHERE status IN ('PENDING', 'SENDING') AND isAttachment = 1 " +
+      "ORDER BY timestampMillis ASC"
+  )
+  suspend fun getPendingFileMessages(): List<PendingMessageEntity>
+
   @Query("SELECT * FROM pending_outgoing_messages ORDER BY timestampMillis ASC")
   suspend fun getAllMessages(): List<PendingMessageEntity>
 
@@ -33,6 +47,12 @@ interface PendingMessageDao {
 
   @Query("UPDATE pending_outgoing_messages SET status = :status WHERE messageId = :messageId")
   suspend fun updateStatus(messageId: String, status: String)
+
+  @Query("UPDATE pending_outgoing_messages SET status = :status, retryCount = :retryCount WHERE messageId = :messageId")
+  suspend fun updateStatusAndRetry(messageId: String, status: String, retryCount: Int)
+
+  @Query("UPDATE pending_outgoing_messages SET status = 'PENDING' WHERE status = 'SENDING'")
+  suspend fun resetStuckSendingToPending()
 
   @Query("UPDATE pending_outgoing_messages SET status = 'SENT' WHERE messageId IN (:messageIds)")
   suspend fun markSentBatch(messageIds: List<String>)

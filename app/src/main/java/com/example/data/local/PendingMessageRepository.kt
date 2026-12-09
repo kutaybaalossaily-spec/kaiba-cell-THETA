@@ -22,12 +22,28 @@ class PendingMessageRepository(
     dao.getPendingMessages()
   }
 
+  suspend fun getPendingTextMessages(): List<PendingMessageEntity> = withContext(Dispatchers.IO) {
+    dao.getPendingTextMessages()
+  }
+
+  suspend fun getPendingFileMessages(): List<PendingMessageEntity> = withContext(Dispatchers.IO) {
+    dao.getPendingFileMessages()
+  }
+
   suspend fun getAllRecords(): List<PendingMessageEntity> = withContext(Dispatchers.IO) {
     dao.getAllMessages()
   }
 
   suspend fun updateStatus(messageId: String, status: String) = withContext(Dispatchers.IO) {
     dao.updateStatus(messageId, status)
+  }
+
+  suspend fun updateStatusAndRetry(messageId: String, status: String, retryCount: Int) = withContext(Dispatchers.IO) {
+    dao.updateStatusAndRetry(messageId, status, retryCount)
+  }
+
+  suspend fun resetStuckSendingToPending() = withContext(Dispatchers.IO) {
+    dao.resetStuckSendingToPending()
   }
 
   suspend fun markMessagesSent(messageIds: List<String>) = withContext(Dispatchers.IO) {

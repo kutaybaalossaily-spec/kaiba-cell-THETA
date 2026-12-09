@@ -91,6 +91,7 @@ import com.example.ui.theme.listenerStatusLabel
 @Composable
 fun WorkspaceSidebar(
   uiState: MirsalUiState,
+  conversations: List<ConversationThread> = uiState.conversations,
   onCyclePresence: () -> Unit,
   onOpenAddContact: () -> Unit,
   onOpenContacts: () -> Unit = {},
@@ -115,10 +116,11 @@ fun WorkspaceSidebar(
   val colors = MirsalTheme.colors
   val strings = LocalStrings.current
 
-  val filteredConversations = remember(uiState.conversations, uiState.searchQuery) {
+  val filteredConversations = remember(conversations, uiState.searchQuery) {
     val q = uiState.searchQuery.trim()
-    if (q.isEmpty()) uiState.conversations
-    else uiState.conversations.filter {
+    val uniqueConvs = conversations.distinctBy { it.id }
+    if (q.isEmpty()) uniqueConvs
+    else uniqueConvs.filter {
       it.title.contains(q, ignoreCase = true) ||
         it.peerId.contains(q, ignoreCase = true) ||
         it.alias.contains(q, ignoreCase = true) ||

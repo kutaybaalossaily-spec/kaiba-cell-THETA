@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.example.model.AttachmentInfo
 import com.example.model.ChatMessage
+import com.example.model.ConversationThread
 import com.example.model.DecentralizedPeer
 import com.example.model.IceServerSettings
 import com.example.model.MirsalUiState
@@ -68,6 +69,7 @@ import com.example.webrtc.WebRtcEngine
 @Composable
 fun CommunicationRoomScreen(
   uiState: MirsalUiState,
+  dbConversations: List<ConversationThread> = uiState.conversations,
   webRtcEngine: WebRtcEngine,
   onCyclePresence: () -> Unit,
   onOpenAddContact: () -> Unit,
@@ -149,8 +151,20 @@ fun CommunicationRoomScreen(
   onDownloadAttachment: (AttachmentInfo) -> Unit = {},
   onMarkViewOnceOpened: (String, String) -> Unit = { _, _ -> },
 ) {
-  val activeConv = remember(uiState.conversations, uiState.activeConversationId) {
-    uiState.conversations.firstOrNull { it.id == uiState.activeConversationId }
+  val conversationsList = remember(dbConversations, uiState.conversations, uiState.isPreferencesHydrated) {
+    val liveById = uiState.conversations.associateBy { it.id }
+    val source = if (uiState.isPreferencesHydrated && dbConversations.isNotEmpty()) {
+      dbConversations.map { dbConv ->
+        val live = liveById[dbConv.id]
+        if (live != null && live.presence != dbConv.presence) dbConv.copy(presence = live.presence) else dbConv
+      }
+    } else {
+      uiState.conversations
+    }
+    source.distinctBy { it.id }
+  }
+  val activeConv = remember(conversationsList, uiState.activeConversationId) {
+    conversationsList.firstOrNull { it.id == uiState.activeConversationId }
   }
   val activeMessages = remember(uiState.messagesByConversation, activeConv?.id) {
     activeConv?.let { uiState.messagesByConversation[it.id] }.orEmpty()
@@ -217,6 +231,7 @@ fun CommunicationRoomScreen(
           Row(modifier = Modifier.fillMaxSize()) {
             WorkspaceSidebar(
               uiState = uiState,
+              conversations = conversationsList,
               onCyclePresence = onCyclePresence,
               onOpenAddContact = onOpenAddContact,
               onOpenContacts = onOpenContacts,
@@ -299,12 +314,13 @@ fun CommunicationRoomScreen(
             },
             label = "compact_sidebar_chat_transition",
           ) { convId ->
-            val conv = remember(convId, uiState.conversations) {
-              if (convId == null) null else uiState.conversations.firstOrNull { it.id == convId }
+            val conv = remember(convId, conversationsList) {
+              if (convId == null) null else conversationsList.firstOrNull { it.id == convId }
             }
             if (conv == null) {
               WorkspaceSidebar(
                 uiState = uiState,
+                conversations = conversationsList,
                 onCyclePresence = onCyclePresence,
                 onOpenAddContact = onOpenAddContact,
                 onOpenContacts = onOpenContacts,

@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Hub
@@ -1511,24 +1512,36 @@ private fun ChatMessageBubble(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
             if (message.isLocal) {
-              Text(
-                text = message.deliveryState.symbol,
-                style = MaterialTheme.typography.labelSmall.copy(
-                  letterSpacing = if (
-                    message.deliveryState == MessageDeliveryState.PENDING ||
-                    message.deliveryState == MessageDeliveryState.SENDING
-                  ) 0.sp else (-1).sp,
-                  fontWeight = FontWeight.ExtraBold,
-                ),
-                color = when (message.deliveryState) {
-                  MessageDeliveryState.READ -> colors.readTick
-                  MessageDeliveryState.DELIVERED -> colors.sentTick
-                  MessageDeliveryState.SENT -> colors.textSecondary
-                  MessageDeliveryState.PENDING,
-                  MessageDeliveryState.SENDING -> colors.textMuted
-                },
-                modifier = Modifier.testTag("msg_ticks_${message.id}"),
-              )
+              if (message.deliveryState == MessageDeliveryState.FAILED) {
+                Icon(
+                  imageVector = Icons.Rounded.Error,
+                  contentDescription = if (strings.isArabic) "فشل الإرسال" else "Send failed",
+                  tint = colors.statusError,
+                  modifier = Modifier
+                    .size(16.dp)
+                    .testTag("msg_ticks_${message.id}"),
+                )
+              } else {
+                Text(
+                  text = message.deliveryState.symbol,
+                  style = MaterialTheme.typography.labelSmall.copy(
+                    letterSpacing = if (
+                      message.deliveryState == MessageDeliveryState.PENDING ||
+                      message.deliveryState == MessageDeliveryState.SENDING
+                    ) 0.sp else (-1).sp,
+                    fontWeight = FontWeight.ExtraBold,
+                  ),
+                  color = when (message.deliveryState) {
+                    MessageDeliveryState.READ -> colors.readTick
+                    MessageDeliveryState.DELIVERED -> colors.sentTick
+                    MessageDeliveryState.SENT -> colors.textSecondary
+                    MessageDeliveryState.PENDING,
+                    MessageDeliveryState.SENDING -> colors.textMuted
+                    MessageDeliveryState.FAILED -> colors.statusError
+                  },
+                  modifier = Modifier.testTag("msg_ticks_${message.id}"),
+                )
+              }
             }
             if (message.isLocal && !isGroup) {
               Icon(

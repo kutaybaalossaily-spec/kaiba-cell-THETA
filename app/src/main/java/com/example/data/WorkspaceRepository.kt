@@ -9,6 +9,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.example.data.local.normalizeDirectPeerId
 import com.example.model.AttachmentInfo
 import com.example.model.ChatMessage
 import com.example.model.ConversationThread
@@ -51,12 +52,12 @@ class WorkspaceRepository(private val context: Context) {
   }
 
   suspend fun findDirectConversationIdByPeerId(peerId: String): String? = withContext(Dispatchers.IO) {
-    val normalized = peerId.trim().lowercase()
+    val normalized = normalizeDirectPeerId(peerId)
     if (normalized.isEmpty()) return@withContext null
     val snapshot = loadWorkspace()
     snapshot.conversations.firstOrNull { conv ->
       conv.type == ConversationType.DIRECT &&
-        (conv.peerId.equals(normalized, ignoreCase = true) || conv.id.equals("dm_$normalized", ignoreCase = true))
+        (normalizeDirectPeerId(conv.peerId) == normalized || conv.id.equals("dm_$normalized", ignoreCase = true))
     }?.id
   }
 
@@ -83,8 +84,8 @@ class WorkspaceRepository(private val context: Context) {
 
     snapshot.conversations.forEach { conv ->
       val key = if (conv.type == ConversationType.DIRECT) {
-        val normPeer = conv.peerId.trim().lowercase().ifBlank {
-          conv.id.removePrefix("dm_").trim().lowercase()
+        val normPeer = normalizeDirectPeerId(conv.peerId).ifBlank {
+          if (conv.id.startsWith("dm_", ignoreCase = true)) normalizeDirectPeerId(conv.id) else ""
         }
         if (normPeer.isNotBlank()) "direct:$normPeer" else "id:${conv.id.lowercase()}"
       } else {
@@ -96,12 +97,32 @@ class WorkspaceRepository(private val context: Context) {
     val dedupedConvs = mutableListOf<ConversationThread>()
     grouped.values.forEach { duplicates ->
       if (duplicates.size == 1) {
-        dedupedConvs += duplicates.first()
+        val single = duplicates.first()
+        if (single.type == ConversationType.DIRECT) {
+          val normPeer = normalizeDirectPeerId(single.peerId).ifBlank {
+            if (single.id.startsWith("dm_", ignoreCase = true)) normalizeDirectPeerId(single.id) else ""
+          }
+          val canonicalId = if (normPeer.isNotBlank()) "dm_$normPeer" else single.id
+          if (normPeer.isNotBlank() && single.id != canonicalId) {
+            val moved = mergedMessages.remove(single.id).orEmpty().map { m ->
+              if (m.conversationId == canonicalId) m else m.copy(conversationId = canonicalId)
+            }
+            if (moved.isNotEmpty()) {
+              val existing = mergedMessages[canonicalId].orEmpty()
+              mergedMessages[canonicalId] = (existing + moved).associateBy { it.id }.values.sortedBy { it.timestampMillis }
+            }
+            dedupedConvs += single.copy(id = canonicalId, peerId = normPeer)
+          } else {
+            dedupedConvs += if (normPeer.isNotBlank() && single.peerId != normPeer) single.copy(peerId = normPeer) else single
+          }
+        } else {
+          dedupedConvs += single
+        }
         return@forEach
       }
 
       val primary = duplicates.firstOrNull { conv ->
-        val normPeer = conv.peerId.trim().lowercase()
+        val normPeer = normalizeDirectPeerId(conv.peerId)
         normPeer.isNotBlank() && conv.id.equals("dm_$normPeer", ignoreCase = true)
       } ?: duplicates.maxByOrNull { it.lastTimestampMillis } ?: duplicates.first()
 
@@ -311,6 +332,180 @@ class WorkspaceRepository(private val context: Context) {
         null,
       )
       destFile.absolutePath
+    }.getOrNull()
+  }
+
+  private fun saveStreamToPublicStorage(
+    uniqueFileName: String,
+    mimeType: String,
+    sourceFile: File,
+    isImage: Boolean,
+  ): String? {
+    val fileLen = sourceFile.length()
+    if (fileLen <= 0L || fileLen > MAX_ATTACHMENT_BYTES) return null
+    val effectiveMime = resolveEffectiveMimeType(uniqueFileName, mimeType)
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val savedUri = runCatching {
+        val resolver = context.contentResolver
+        val relativePath = if (isImage) {
+          "${Environment.DIRECTORY_PICTURES}/$PUBLIC_FOLDER_NAME"
+        } else {
+          "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_FOLDER_NAME"
+        }
+        val collectionUri = if (isImage) {
+          MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+          MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
+        val values = ContentValues().apply {
+          put(MediaStore.MediaColumns.DISPLAY_NAME, uniqueFileName)
+          put(MediaStore.MediaColumns.MIME_TYPE, effectiveMime)
+          put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+          put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val itemUri = resolver.insert(collectionUri, values) ?: return@runCatching null
+        val wrote = runCatching {
+          sourceFile.inputStream().use { input ->
+            resolver.openOutputStream(itemUri)?.use { out ->
+              val buf = ByteArray(8192)
+              while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                out.write(buf, 0, read)
+              }
+              out.flush()
+              true
+            } ?: false
+          }
+        }.getOrDefault(false)
+        if (!wrote) {
+          runCatching { resolver.delete(itemUri, null, null) }
+          return@runCatching null
+        }
+        runCatching {
+          resolver.update(
+            itemUri,
+            ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+            null,
+            null,
+          )
+        }
+        itemUri.toString()
+      }.getOrNull()
+      if (!savedUri.isNullOrBlank()) return savedUri
+    }
+
+    return runCatching {
+      @Suppress("DEPRECATION")
+      val basePublicDir = Environment.getExternalStoragePublicDirectory(
+        if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+      )
+      val targetDir = File(basePublicDir, PUBLIC_FOLDER_NAME).apply { mkdirs() }
+      val destFile = File(targetDir, uniqueFileName)
+      if (!destFile.canonicalPath.startsWith(targetDir.canonicalPath + File.separator)) {
+        return@runCatching null
+      }
+      sourceFile.inputStream().use { input ->
+        destFile.outputStream().use { out ->
+          val buf = ByteArray(8192)
+          while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            out.write(buf, 0, read)
+          }
+          out.flush()
+        }
+      }
+      MediaScannerConnection.scanFile(
+        context,
+        arrayOf(destFile.absolutePath),
+        arrayOf(effectiveMime),
+        null,
+      )
+      destFile.absolutePath
+    }.getOrNull()
+  }
+
+  suspend fun copyUriToLocalAttachmentInfo(
+    uri: Uri,
+    isViewOnce: Boolean = false,
+  ): AttachmentInfo? = withContext(Dispatchers.IO) {
+    runCatching {
+      val resolver = context.contentResolver
+      val rawMimeType = resolver.getType(uri) ?: "application/octet-stream"
+      var fileName = "ملف_مرفق"
+      runCatching {
+        resolver.query(uri, null, null, null, null)?.use { cursor ->
+          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0 && cursor.moveToFirst()) {
+            fileName = cursor.getString(idx) ?: fileName
+          }
+        }
+      }
+      val mimeType = resolveEffectiveMimeType(fileName, rawMimeType)
+      val id = UUID.randomUUID().toString()
+      val safeName = fileName.replace(Regex("[^a-zA-Z0-9._\\-\\u0600-\\u06FF]"), "_")
+        .trim('.')
+        .take(80)
+        .ifBlank { "file" }
+
+      val baseDir = attachmentsDir
+      val destFile = File(baseDir, "${id}_$safeName")
+      if (!destFile.canonicalPath.startsWith(baseDir.canonicalPath + File.separator)) {
+        return@runCatching null
+      }
+
+      var totalBytes = 0L
+      val copied = resolver.openInputStream(uri)?.use { input ->
+        destFile.outputStream().use { output ->
+          val chunk = ByteArray(8192)
+          while (true) {
+            val read = input.read(chunk)
+            if (read <= 0) break
+            totalBytes += read
+            if (totalBytes > MAX_ATTACHMENT_BYTES) {
+              return@use false
+            }
+            output.write(chunk, 0, read)
+          }
+          output.flush()
+          totalBytes > 0L
+        }
+      } ?: false
+
+      if (!copied) {
+        runCatching { destFile.delete() }
+        return@runCatching null
+      }
+
+      val isCameraOrAppLocalUri = uri.authority == "${context.packageName}.fileprovider" || uri.scheme == "file"
+      val publicSavedPathOrUri = if (!isViewOnce && isCameraOrAppLocalUri) {
+        saveStreamToPublicStorage(
+          uniqueFileName = "${id.take(8)}_$safeName",
+          mimeType = mimeType,
+          sourceFile = destFile,
+          isImage = mimeType.startsWith("image/"),
+        )
+      } else {
+        null
+      }
+
+      val resolvedLocalPath = if (!publicSavedPathOrUri.isNullOrBlank()) {
+        runCatching { destFile.delete() }
+        publicSavedPathOrUri
+      } else {
+        destFile.absolutePath
+      }
+
+      AttachmentInfo(
+        id = id,
+        fileName = fileName,
+        mimeType = mimeType,
+        sizeBytes = totalBytes,
+        localPathOrUri = resolvedLocalPath,
+        isVoiceNote = false,
+      )
     }.getOrNull()
   }
 

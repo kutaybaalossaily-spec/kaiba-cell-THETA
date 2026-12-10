@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import com.example.crypto.DecentralizedIdentityCrypto
 import com.example.model.InAppMessageBanner
 import com.example.model.IncomingCallPrompt
+import com.example.notifications.CallerDisplayNameResolver
 import com.example.ui.theme.BrandAccept
 import com.example.ui.theme.BrandBackground
 import com.example.ui.theme.BrandCard
@@ -199,6 +200,22 @@ fun IncomingCallOverlay(
   modifier: Modifier = Modifier,
 ) {
   val strings = LocalStrings.current
+  val displayCallerName = remember(prompt.callerName, prompt.peerId, strings.defaultUserName) {
+    val resolved = CallerDisplayNameResolver.selectBestCallerName(
+      roomSavedTitle = null,
+      contactSavedName = null,
+      signalingCallerName = prompt.callerName,
+      peerId = prompt.peerId,
+    )
+    if (resolved == "Kaiba Cell" && prompt.peerId.isBlank()) {
+      strings.defaultUserName
+    } else {
+      resolved
+    }
+  }
+  val shortPeerLabel = remember(prompt.peerId) {
+    if (prompt.peerId.isNotBlank()) DecentralizedIdentityCrypto.shortPeerId(prompt.peerId) else ""
+  }
   val infiniteTransition = rememberInfiniteTransition(label = "incoming_call_pulse")
   val pulseScale by infiniteTransition.animateFloat(
     initialValue = 1f,
@@ -305,7 +322,7 @@ fun IncomingCallOverlay(
                   )
                 } else {
                   Text(
-                    text = prompt.callerName.take(1).ifBlank { "K" },
+                    text = displayCallerName.take(1).ifBlank { "K" },
                     style = MaterialTheme.typography.displaySmall,
                     fontWeight = FontWeight.Bold,
                     color = BrandPrimary,
@@ -331,7 +348,7 @@ fun IncomingCallOverlay(
           }
 
           Text(
-            text = prompt.callerName.ifBlank { strings.defaultUserName },
+            text = displayCallerName.ifBlank { strings.defaultUserName },
             style = MaterialTheme.typography.headlineMedium.copy(
               fontSize = 24.sp,
               lineHeight = 32.sp,
@@ -343,9 +360,9 @@ fun IncomingCallOverlay(
             overflow = TextOverflow.Ellipsis,
           )
 
-          if (prompt.peerId.isNotBlank()) {
+          if (shortPeerLabel.isNotBlank() && !displayCallerName.equals(shortPeerLabel, ignoreCase = true)) {
             Text(
-              text = DecentralizedIdentityCrypto.shortPeerId(prompt.peerId),
+              text = shortPeerLabel,
               fontFamily = JetBrainsMonoFamily,
               style = MaterialTheme.typography.labelMedium,
               color = BrandTextSecondary,

@@ -42,6 +42,15 @@ class PendingMessageRepository(
     dao.updateStatusAndRetry(messageId, status, retryCount)
   }
 
+  suspend fun updateStatusAndFailure(
+    messageId: String,
+    status: String,
+    retryCount: Int,
+    failureReason: String?,
+  ) = withContext(Dispatchers.IO) {
+    dao.updateStatusAndFailure(messageId, status, retryCount, failureReason)
+  }
+
   suspend fun resetStuckSendingToPending() = withContext(Dispatchers.IO) {
     dao.resetStuckSendingToPending()
   }
@@ -49,6 +58,10 @@ class PendingMessageRepository(
   suspend fun markMessagesSent(messageIds: List<String>) = withContext(Dispatchers.IO) {
     if (messageIds.isEmpty()) return@withContext
     dao.markSentBatch(messageIds)
+  }
+
+  suspend fun deleteByMessageId(messageId: String) = withContext(Dispatchers.IO) {
+    dao.deleteByMessageId(messageId)
   }
 
   suspend fun deleteByConversation(conversationId: String) = withContext(Dispatchers.IO) {

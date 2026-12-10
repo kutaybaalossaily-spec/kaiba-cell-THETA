@@ -1,5 +1,8 @@
 package com.example.ui.components
 
+import android.content.Intent
+import android.provider.ContactsContract
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +24,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Hub
@@ -49,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -59,9 +64,31 @@ import com.example.model.ChatMessage
 import com.example.model.ConversationThread
 import com.example.model.ConversationType
 import com.example.model.DecentralizedPeer
+import com.example.notifications.CallerDisplayNameResolver
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalStrings
 import com.example.ui.theme.MirsalTheme
+
+internal fun buildSaveToPhoneContactsIntent(
+  displayName: String,
+  peerId: String,
+  contactFallbackName: String? = null,
+): Intent {
+  val cleanPeerId = peerId.trim()
+  val resolvedName = CallerDisplayNameResolver.selectBestCallerName(
+    roomSavedTitle = displayName,
+    contactSavedName = contactFallbackName,
+    signalingCallerName = null,
+    peerId = cleanPeerId,
+  )
+  return Intent(Intent.ACTION_INSERT).apply {
+    type = ContactsContract.RawContacts.CONTENT_TYPE
+    putExtra(ContactsContract.Intents.Insert.NAME, resolvedName)
+    if (cleanPeerId.isNotBlank()) {
+      putExtra(ContactsContract.Intents.Insert.NOTES, "Kaiba Peer ID: $cleanPeerId")
+    }
+  }
+}
 
 @Composable
 fun DetailsDrawerPanel(
@@ -81,6 +108,7 @@ fun DetailsDrawerPanel(
   modifier: Modifier = Modifier,
 ) {
   val clipboard = LocalClipboardManager.current
+  val context = LocalContext.current
   var inviteInput by remember { mutableStateOf("") }
   var inviteError by remember { mutableStateOf<String?>(null) }
 
@@ -150,10 +178,11 @@ fun DetailsDrawerPanel(
               Icon(Icons.Rounded.QrCode2, contentDescription = strings.qrShort, modifier = Modifier.size(18.dp))
             }
           }
-          val isPeerSaved = remember(conversation.peerId, contacts) {
-            conversation.peerId.isNotBlank() &&
-              contacts.any { it.peerId.equals(conversation.peerId, ignoreCase = true) }
+          val matchedContact = remember(conversation.peerId, contacts) {
+            if (conversation.peerId.isBlank()) null
+            else contacts.firstOrNull { it.peerId.equals(conversation.peerId, ignoreCase = true) }
           }
+          val isPeerSaved = matchedContact != null
           if (conversation.peerId.isNotBlank() && !isPeerSaved) {
             Button(
               onClick = onSaveToContacts,
@@ -170,6 +199,40 @@ fun DetailsDrawerPanel(
               Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
               Text(strings.extra.addToContactsBtn, fontWeight = FontWeight.Bold)
+            }
+          }
+          if (conversation.peerId.isNotBlank()) {
+            OutlinedButton(
+              onClick = {
+                val intent = buildSaveToPhoneContactsIntent(
+                  displayName = conversation.title,
+                  peerId = conversation.peerId,
+                  contactFallbackName = matchedContact?.displayName,
+                )
+                val opened = runCatching {
+                  context.startActivity(intent)
+                  true
+                }.getOrDefault(false)
+                if (!opened) {
+                  Toast.makeText(context, strings.extra.noContactsAppToast, Toast.LENGTH_SHORT).show()
+                }
+              },
+              shape = RoundedCornerShape(14.dp),
+              border = BorderStroke(1.dp, colors.accentSky.copy(alpha = 0.65f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("details_save_to_phone_contacts_button"),
+            ) {
+              Icon(Icons.Rounded.Contacts, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = strings.extra.saveToPhoneContactsBtn,
+                color = colors.accentSky,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
             }
           }
         }

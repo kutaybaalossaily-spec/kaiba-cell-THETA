@@ -27,6 +27,7 @@ data class PendingMessageEntity(
   val isViewOnce: Boolean = false,
   val status: String = STATUS_PENDING,
   val retryCount: Int = 0,
+  val failureReason: String? = null,
 ) {
   companion object {
     const val STATUS_PENDING = "PENDING"

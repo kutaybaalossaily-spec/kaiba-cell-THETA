@@ -737,6 +737,8 @@ fun MirsalAppRoot(
             onSearchQueryChange = viewModel::updateSearchQuery,
             onAddPeerOrStartChat = { input, cb -> viewModel.addPeerOrStartDirectChat(input, "", cb) },
             onSelectConversation = viewModel::selectConversation,
+            onTogglePinConversation = viewModel::togglePinConversation,
+            onMarkAllAsRead = viewModel::markAllConversationsAsRead,
             onClearActiveConversation = viewModel::clearActiveConversationSelection,
             onAcceptPendingRequest = viewModel::acceptPendingRequest,
             onDeclinePendingRequest = viewModel::declinePendingRequest,
@@ -849,6 +851,10 @@ fun MirsalAppRoot(
                 viewModel.markViewOnceOpened(convId, messageId, attachmentId)
               }
             },
+            onRetryMessage = { msg ->
+              viewModel.retryOutgoingMessage(msg.conversationId, msg.id)
+            },
+            onPurgeExpiredMessages = viewModel::purgeExpiredMessages,
           )
         }
       }

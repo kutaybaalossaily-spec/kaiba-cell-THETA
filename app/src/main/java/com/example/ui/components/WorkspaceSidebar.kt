@@ -6,8 +6,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,6 +37,7 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GroupAdd
@@ -42,6 +46,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -53,10 +58,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -89,6 +97,7 @@ import com.example.ui.theme.formatCleanConversationPreview
 import com.example.ui.theme.formatLocalizedTime
 import com.example.ui.theme.listenerStatusLabel
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WorkspaceSidebar(
   uiState: MirsalUiState,
@@ -104,6 +113,8 @@ fun WorkspaceSidebar(
   onSearchQueryChange: (String) -> Unit,
   onAddPeerOrStartChat: (String, (String?) -> Unit) -> Unit,
   onSelectConversation: (String) -> Unit,
+  onTogglePinConversation: (String) -> Unit = {},
+  onMarkAllAsRead: () -> Unit = {},
   onAcceptPendingRequest: (String) -> Unit,
   onDeclinePendingRequest: (String) -> Unit,
   onBlockPendingRequest: (String) -> Unit,
@@ -113,13 +124,19 @@ fun WorkspaceSidebar(
   var pendingExpanded by remember { mutableStateOf(true) }
   var lanPeersExpanded by remember { mutableStateOf(false) }
   var addPeerFeedback by remember { mutableStateOf<String?>(null) }
+  var actionTargetConversation by remember { mutableStateOf<ConversationThread?>(null) }
 
   val colors = MirsalTheme.colors
   val strings = LocalStrings.current
 
   val filteredConversations = remember(conversations, uiState.searchQuery) {
     val q = uiState.searchQuery.trim()
-    val uniqueConvs = conversations.distinctBy { it.id }
+    val uniqueConvs = conversations
+      .distinctBy { it.id }
+      .sortedWith(
+        compareByDescending<ConversationThread> { it.isPinned }
+          .thenByDescending { it.lastTimestampMillis }
+      )
     if (q.isEmpty()) uniqueConvs
     else uniqueConvs.filter {
       it.title.contains(q, ignoreCase = true) ||
@@ -127,6 +144,9 @@ fun WorkspaceSidebar(
         it.alias.contains(q, ignoreCase = true) ||
         it.lastMessagePreview.contains(q, ignoreCase = true)
     }
+  }
+  val totalUnreadCount = remember(conversations) {
+    conversations.sumOf { it.unreadCount }
   }
 
   val avatarByPeerId = remember(uiState.contacts) {
@@ -711,12 +731,44 @@ fun WorkspaceSidebar(
       }
 
       item(key = "conversations_title", contentType = "section_title") {
-        Text(
-          text = strings.chatsAndSwarmsTitle(filteredConversations.size),
-          style = MaterialTheme.typography.labelLarge,
-          color = colors.textSecondary,
-          modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
-        )
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = strings.chatsAndSwarmsTitle(filteredConversations.size),
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.textSecondary,
+            modifier = Modifier.weight(1f),
+          )
+          if (filteredConversations.isNotEmpty()) {
+            TextButton(
+              onClick = onMarkAllAsRead,
+              enabled = totalUnreadCount > 0,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("mark_all_read_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.DoneAll,
+                contentDescription = strings.extra.markAllReadBtn,
+                tint = if (totalUnreadCount > 0) colors.accentTeal else colors.textMuted,
+                modifier = Modifier.size(16.dp),
+              )
+              Spacer(modifier = Modifier.width(5.dp))
+              Text(
+                text = strings.extra.markAllReadBtn,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (totalUnreadCount > 0) colors.accentTeal else colors.textMuted,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+          }
+        }
       }
 
       items(
@@ -736,6 +788,7 @@ fun WorkspaceSidebar(
           } else null
         }
         val onRowClick = remember(conv.id) { { onSelectConversation(conv.id) } }
+        val onRowLongClick = remember(conv.id, conv.isPinned) { { actionTargetConversation = conv } }
         ConversationRowItem(
           conversation = conv,
           avatarBase64 = if (conv.type == ConversationType.SWARM_GROUP) null else avatarByPeerId[conv.peerId.lowercase()],
@@ -743,6 +796,7 @@ fun WorkspaceSidebar(
           isSelected = conv.id == uiState.activeConversationId,
           typingHint = typingHint,
           onClick = onRowClick,
+          onLongClick = onRowLongClick,
         )
       }
 
@@ -785,6 +839,67 @@ fun WorkspaceSidebar(
                 Text(strings.extra.addContactBtn, color = colors.accentTeal, fontWeight = FontWeight.Bold)
               }
             }
+          }
+        }
+      }
+    }
+  }
+
+  val sheetConv = actionTargetConversation
+  if (sheetConv != null) {
+    ModalBottomSheet(
+      onDismissRequest = { actionTargetConversation = null },
+      sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+      containerColor = colors.surface,
+      contentColor = colors.textPrimary,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .navigationBarsPadding()
+          .padding(horizontal = 18.dp)
+          .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Text(
+          text = sheetConv.title,
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+          color = colors.textPrimary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        HorizontalDivider(color = colors.divider)
+        Surface(
+          shape = MaterialTheme.shapes.medium,
+          color = colors.card,
+          border = BorderStroke(1.dp, colors.border),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .clip(MaterialTheme.shapes.medium)
+            .clickable {
+              onTogglePinConversation(sheetConv.id)
+              actionTargetConversation = null
+            }
+            .testTag("conv_pin_action"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.PushPin,
+              contentDescription = null,
+              tint = colors.accentTeal,
+            )
+            Text(
+              text = if (sheetConv.isPinned) strings.extra.unpinChatAction else strings.extra.pinChatAction,
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+              color = colors.textPrimary,
+            )
           }
         }
       }
@@ -870,6 +985,7 @@ private fun PendingRequestCard(
   }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConversationRowItem(
   conversation: ConversationThread,
@@ -878,6 +994,7 @@ private fun ConversationRowItem(
   isSelected: Boolean,
   typingHint: String? = null,
   onClick: () -> Unit,
+  onLongClick: () -> Unit = {},
 ) {
   val colors = MirsalTheme.colors
   val strings = LocalStrings.current
@@ -900,7 +1017,10 @@ private fun ConversationRowItem(
     modifier = Modifier
       .fillMaxWidth()
       .clip(RoundedCornerShape(14.dp))
-      .clickable(onClick = onClick)
+      .combinedClickable(
+        onClick = onClick,
+        onLongClick = onLongClick,
+      )
       .testTag("conv_item_${conversation.id}"),
   ) {
     Row(
@@ -940,6 +1060,16 @@ private fun ConversationRowItem(
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f, fill = false),
             )
+            if (conversation.isPinned) {
+              Icon(
+                imageVector = Icons.Rounded.PushPin,
+                contentDescription = strings.extra.pinnedChatBadgeDesc,
+                tint = colors.accentTeal,
+                modifier = Modifier
+                  .size(14.dp)
+                  .testTag("conv_pinned_badge_${conversation.id}"),
+              )
+            }
             if (conversation.isMuted) {
               Icon(
                 imageVector = Icons.AutoMirrored.Rounded.VolumeOff,

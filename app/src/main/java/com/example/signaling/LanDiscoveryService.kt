@@ -45,8 +45,21 @@ class LanDiscoveryService(context: Context) {
   private val _discoveredPeers = MutableStateFlow<List<DecentralizedPeer>>(emptyList())
   val discoveredPeers: StateFlow<List<DecentralizedPeer>> = _discoveredPeers.asStateFlow()
 
+  private data class StartConfig(
+    val myPeerId: String,
+    val displayName: String,
+    val publicKeyBase64: String,
+    val wsPort: Int,
+  )
+
   @Volatile
   private var isRunning = false
+
+  @Volatile
+  private var pausedForBackground = false
+
+  @Volatile
+  private var lastStartConfig: StartConfig? = null
 
   fun start(
     myPeerId: String,
@@ -54,8 +67,49 @@ class LanDiscoveryService(context: Context) {
     publicKeyBase64: String,
     wsPort: Int,
   ) {
-    stop()
     if (myPeerId.isBlank()) return
+    val config = StartConfig(
+      myPeerId = myPeerId,
+      displayName = displayName,
+      publicKeyBase64 = publicKeyBase64,
+      wsPort = wsPort,
+    )
+    lastStartConfig = config
+    if (pausedForBackground) {
+      // Do not acquire MulticastLock or emit UDP beacons while paused in idle background
+      return
+    }
+    startInternal(config)
+  }
+
+  fun setBackgroundIdle(idle: Boolean) {
+    if (idle) {
+      pauseForBackground()
+    } else {
+      resumeFromBackground()
+    }
+  }
+
+  fun pauseForBackground() {
+    pausedForBackground = true
+    stopSocketsAndLocks(clearDiscovered = false)
+  }
+
+  fun resumeFromBackground() {
+    val wasPaused = pausedForBackground
+    pausedForBackground = false
+    val config = lastStartConfig ?: return
+    if (wasPaused || !isRunning) {
+      startInternal(config)
+    }
+  }
+
+  fun isDiscoveryRunning(): Boolean = isRunning
+
+  fun isMulticastLockHeld(): Boolean = multicastLock?.isHeld == true
+
+  private fun startInternal(config: StartConfig) {
+    stopSocketsAndLocks(clearDiscovered = true)
     isRunning = true
 
     runCatching {
@@ -67,6 +121,7 @@ class LanDiscoveryService(context: Context) {
     }
 
     listenJob = scope.launch {
+      var errorAttempt = 0
       try {
         val socket = DatagramSocket(null).apply {
           reuseAddress = true
@@ -77,19 +132,20 @@ class LanDiscoveryService(context: Context) {
         listenSocket = socket
         val buffer = ByteArray(4096)
 
-        while (isActive && isRunning && !socket.isClosed) {
+        while (isActive && isRunning && !pausedForBackground && !socket.isClosed) {
           try {
             val packet = DatagramPacket(buffer, buffer.size)
             socket.receive(packet)
+            errorAttempt = 0
             val payload = String(packet.data, 0, packet.length, Charsets.UTF_8)
             val obj = runCatching { JSONObject(payload) }.getOrNull() ?: continue
             if (obj.safeString("kind") != "mirsal_beacon") continue
             val peerId = obj.safeString("peerId").trim().lowercase()
-            if (peerId.isEmpty() || peerId.length > 64 || peerId == myPeerId.lowercase()) continue
+            if (peerId.isEmpty() || peerId.length > 64 || peerId == config.myPeerId.lowercase()) continue
             if (!PEER_ID_PATTERN.matches(peerId)) continue
 
             val senderIp = packet.address?.hostAddress ?: obj.safeString("ip").take(64)
-            val peerPort = obj.safeInt("wsPort", wsPort).takeIf { it in 1..65535 } ?: wsPort
+            val peerPort = obj.safeInt("wsPort", config.wsPort).takeIf { it in 1..65535 } ?: config.wsPort
             val peer = DecentralizedPeer(
               peerId = peerId,
               displayName = obj.safeString("name", "مستخدم محلي").take(64),
@@ -104,11 +160,14 @@ class LanDiscoveryService(context: Context) {
               publishFreshPeers()
             }
           } catch (_: SocketTimeoutException) {
+            errorAttempt = 0
             pruneStalePeers()
           } catch (_: Exception) {
             pruneStalePeers()
-            if (!isRunning || socket.isClosed) break
-            delay(250L)
+            if (!isRunning || pausedForBackground || socket.isClosed) break
+            val backoffMs = ReconnectBackoffPolicy.nextDelayMillis(errorAttempt, pausedForBackground)
+            errorAttempt++
+            delay(backoffMs)
           }
         }
       } catch (_: Exception) {
@@ -117,16 +176,16 @@ class LanDiscoveryService(context: Context) {
     }
 
     beaconJob = scope.launch {
-      while (isActive && isRunning) {
+      while (isActive && isRunning && !pausedForBackground) {
         runCatching {
           val localIp = SignalingCodec.getLocalWifiIpAddress()
           val beacon = JSONObject().apply {
             put("kind", "mirsal_beacon")
-            put("peerId", myPeerId)
-            put("name", displayName)
-            put("pubKey", publicKeyBase64)
+            put("peerId", config.myPeerId)
+            put("name", config.displayName)
+            put("pubKey", config.publicKeyBase64)
             put("ip", localIp)
-            put("wsPort", wsPort)
+            put("wsPort", config.wsPort)
             put("ts", System.currentTimeMillis())
           }.toString().toByteArray(Charsets.UTF_8)
 
@@ -176,7 +235,7 @@ class LanDiscoveryService(context: Context) {
     }
   }
 
-  fun stop() {
+  private fun stopSocketsAndLocks(clearDiscovered: Boolean) {
     isRunning = false
     beaconJob?.cancel()
     beaconJob = null
@@ -188,8 +247,16 @@ class LanDiscoveryService(context: Context) {
       if (multicastLock?.isHeld == true) multicastLock?.release()
     }
     multicastLock = null
-    seenPeers.clear()
-    _discoveredPeers.value = emptyList()
+    if (clearDiscovered) {
+      seenPeers.clear()
+      _discoveredPeers.value = emptyList()
+    }
+  }
+
+  fun stop() {
+    pausedForBackground = false
+    lastStartConfig = null
+    stopSocketsAndLocks(clearDiscovered = true)
   }
 
   fun dispose() {
@@ -199,8 +266,8 @@ class LanDiscoveryService(context: Context) {
 
   companion object {
     private const val DISCOVERY_PORT = 45678
-    private const val BEACON_INTERVAL_MS = 3000L
-    private const val PEER_TTL_MS = 12000L
+    private const val BEACON_INTERVAL_MS = 4500L
+    private const val PEER_TTL_MS = 14000L
     private val PEER_ID_PATTERN = Regex("^[a-z0-9_-]{4,64}$")
   }
 }

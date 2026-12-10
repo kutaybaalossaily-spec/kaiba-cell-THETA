@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
-import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -52,12 +51,9 @@ import com.example.model.DecentralizedPeer
 import com.example.model.IceServerSettings
 import com.example.model.InAppMessageBanner
 import com.example.model.IncomingCallPrompt
-import com.example.model.MediaAccessState
 import com.example.model.MessageDeliveryState
 import com.example.model.MirsalUiState
 import com.example.model.NetworkPathType
-import com.example.model.NetworkQualityInfo
-import com.example.model.NetworkQualityLevel
 import com.example.model.PendingRequest
 import com.example.model.PresenceStatus
 import com.example.model.SettingsTab
@@ -67,6 +63,7 @@ import com.example.model.SwarmMember
 import com.example.model.VideoQuality
 import com.example.model.VideoQualityMode
 import com.example.model.VoiceRecordingState
+import com.example.notifications.CallerDisplayNameResolver
 import com.example.notifications.DeviceNotificationAdapter
 import com.example.notifications.IncomingCallFloatingOverlay
 import com.example.signaling.DecentralizedMeshSignaling
@@ -81,6 +78,7 @@ import com.example.telecom.KaibaConnection
 import com.example.telecom.KaibaConnectionService
 import com.example.ui.theme.formatAttachmentKindLabel
 import com.example.ui.theme.stringsFor
+import com.example.webrtc.FileTransferOutcome
 import com.example.webrtc.WebRtcEngine
 import com.example.webrtc.WebRtcEvent
 import android.util.Log
@@ -120,6 +118,29 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Evaluates effective peer presence from real transport liveness (DataChannel, LAN, or fresh signaling activity)
+ * to prevent stale "ONLINE" status after silent network disconnects.
+ */
+internal object PresenceLivenessPolicy {
+  const val PRESENCE_STALE_TIMEOUT_MS = 22_000L
+
+  fun evaluateEffectivePresence(
+    currentPresence: PresenceStatus,
+    isDataChannelOpen: Boolean,
+    isOnLan: Boolean,
+    hasActiveSignalingTransport: Boolean,
+    lastActivityAtMs: Long,
+    nowMs: Long,
+  ): PresenceStatus {
+    if (isDataChannelOpen || isOnLan) return PresenceStatus.ONLINE
+    if (currentPresence == PresenceStatus.OFFLINE) return PresenceStatus.OFFLINE
+    if (!hasActiveSignalingTransport) return PresenceStatus.OFFLINE
+    val elapsed = if (lastActivityAtMs > 0L) nowMs - lastActivityAtMs else Long.MAX_VALUE
+    return if (elapsed <= PRESENCE_STALE_TIMEOUT_MS) currentPresence else PresenceStatus.OFFLINE
+  }
+}
 
 /**
  * Process-scoped core engine for Kaiba Cell.
@@ -170,6 +191,8 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   private val outgoingCallTargets = ConcurrentHashMap<String, Boolean>()
   private val pendingCallRosters = ConcurrentHashMap<String, List<CallRosterMember>>()
   private val pendingAttachmentBytesCache = ConcurrentHashMap<String, ByteArray>()
+  private val pendingOutgoingQueue = ConcurrentHashMap<String, PendingMessageEntity>()
+  private val lastPeerActivityMillis = ConcurrentHashMap<String, Long>()
   private val pendingAutoOfferPeers = CopyOnWriteArrayList<String>()
   private val autoPairingInFlight = ConcurrentHashMap<String, Long>()
   private val processedReactionEvents = ConcurrentHashMap<String, Long>()
@@ -198,6 +221,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   private var groupCallNoticeJob: Job? = null
   private var localTypingIdleJob: Job? = null
   private var disappearingCleanupJob: Job? = null
+  private var presenceWatchdogJob: Job? = null
   private var audioWatchdogJob: Job? = null
   private var lastTypingSentAtMillis: Long = 0L
   private var lastTypingSentConvId: String = ""
@@ -225,6 +249,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     PhoneAccountHandle(ComponentName(appContext, KaibaConnectionService::class.java), KAIBA_PHONE_ACCOUNT_ID)
   }
   private val activeTelecomConnections = ConcurrentHashMap<String, KaibaConnection>()
+  private val inFlightInviteCallIds = ConcurrentHashMap.newKeySet<String>()
   @Volatile
   private var activeTelecomConnection: KaibaConnection? = null
 
@@ -295,16 +320,17 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       val dedupedSnapshot = workspaceRepo.deduplicateWorkspaceSnapshot(
         snapshot.copy(conversations = (roomConvs + snapshot.conversations))
       )
-      val (cleanedConvs, cleanedMsgs, expiredFiles) = stripExpiredMessages(
+      val (cleanedConvsRaw, cleanedMsgs, expiredFiles) = stripExpiredMessages(
         conversations = dedupedSnapshot.conversations,
         messagesByConversation = dedupedSnapshot.messagesByConversation,
         nowMillis = nowInit,
       )
+      val cleanedConvs = resetTransientPresenceToOfflineIfNotLive(cleanedConvsRaw)
       roomConversationsCache.clear()
       cleanedConvs.forEach { roomConversationsCache[it.id] = it }
       conversationRepo.syncConversationsSnapshot(cleanedConvs)
       val mergedInitialContacts = mergeContactLists(
-        saved = initialContacts,
+        saved = initialContacts.map { it.copy(presence = PresenceStatus.OFFLINE) },
         current = _uiState.value.contacts,
         directConvs = cleanedConvs,
         blockedPeers = initialBlocked,
@@ -320,7 +346,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           profileImageUri = savedAvatarUri,
           appLanguage = savedLanguage,
           themeMode = savedTheme,
-          conversations = cleanedConvs,
+          conversations = sortConversations(cleanedConvs),
           messagesByConversation = cleanedMsgs,
           pendingRequests = dedupedSnapshot.pendingRequests,
           contacts = mergedInitialContacts,
@@ -523,13 +549,29 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   private fun canRunWebRtcSessionNow(): Boolean =
     isAppInForeground || isCallInProgress() || webRtcEngine.isCallActive
 
+  fun hasActiveFileTransfer(): Boolean =
+    activeFileTransferJobs.isNotEmpty() || webRtcEngine.hasActiveFileTransfers()
+
+  fun hasActiveBackgroundWork(): Boolean =
+    isCallInProgress() || webRtcEngine.isCallActive || hasActiveFileTransfer()
+
   fun ensureStartedInBackground() {
     val state = _uiState.value
     if (state.isUnlocked) {
-      val needsWsReconnect = !wsTransport.currentEndpoint().isNullOrBlank() && !wsTransport.isConnected
+      val hasActiveWork = hasActiveBackgroundWork()
+      val idleBackground = !isAppInForeground && !hasActiveWork
+      if (idleBackground) {
+        lanDiscovery.setBackgroundIdle(true)
+        meshSignaling.setBackgroundIdle(true)
+        wsTransport.setBackgroundIdle(true)
+      }
+      val needsWsReconnect = !wsTransport.currentEndpoint().isNullOrBlank() &&
+        !wsTransport.isConnected &&
+        !wsTransport.isReconnecting
+      val needsMeshReconnect = !meshSignaling.hasAnyConnectedRelay() && !meshSignaling.isAnyRelayReconnecting()
       if (!NativeBackgroundBridge.isKeepAliveActive.value ||
         !localWsServer.isRunning ||
-        !meshSignaling.hasAnyConnectedRelay() ||
+        needsMeshReconnect ||
         needsWsReconnect
       ) {
         reconnectSignalingNow(quiet = true)
@@ -576,6 +618,13 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     } else null
   }
 
+  private fun sortConversations(list: List<ConversationThread>): List<ConversationThread> {
+    return list.sortedWith(
+      compareByDescending<ConversationThread> { it.isPinned }
+        .thenByDescending { it.lastTimestampMillis }
+    )
+  }
+
   private fun persistWorkspaceAsync() {
     persistDebounceJob?.cancel()
     persistDebounceJob = engineScope.launch(Dispatchers.IO) {
@@ -589,7 +638,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       val state = _uiState.value
       val cleanSnapshot = workspaceRepo.deduplicateWorkspaceSnapshot(
         WorkspaceSnapshot(
-          conversations = state.conversations,
+          conversations = sortConversations(state.conversations),
           messagesByConversation = state.messagesByConversation,
           pendingRequests = state.pendingRequests,
         )
@@ -713,6 +762,14 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             signaling = state.signaling.copy(activePeerSessionCount = mediaMap.size),
             callState = state.callState.copy(participants = updatedParticipants),
           )
+        }
+      }
+    }
+    engineScope.launch {
+      webRtcEngine.fileTransferProgress.collect { progressMap ->
+        _uiState.update { state ->
+          if (state.fileTransferProgressByFileId == progressMap) state
+          else state.copy(fileTransferProgressByFileId = progressMap)
         }
       }
     }
@@ -953,7 +1010,11 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
               }
               state.copy(
                 isDataChannelOpen = anyOpen,
-                connectionStatus = if (anyOpen) connectedStatus else state.connectionStatus,
+                connectionStatus = when {
+                  anyOpen -> connectedStatus
+                  isConnectedStatus(state.connectionStatus) -> ConnectionStatus.DISCONNECTED
+                  else -> state.connectionStatus
+                },
                 callState = state.callState.copy(participants = updatedParticipants),
               )
             }
@@ -979,6 +1040,21 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
                 updatePeerPresence(event.peerKey, PresenceStatus.OFFLINE)
               }
             }
+          }
+
+          is WebRtcEvent.PeerHeartbeatTimedOut -> {
+            val anyOpen = webRtcEngine.remotePeerMedia.value.values.any { it.isDataChannelOpen }
+            _uiState.update { state ->
+              state.copy(
+                isDataChannelOpen = anyOpen,
+                connectionStatus = if (!anyOpen && isConnectedStatus(state.connectionStatus)) {
+                  ConnectionStatus.DISCONNECTED
+                } else {
+                  state.connectionStatus
+                },
+              )
+            }
+            updatePeerPresence(event.peerKey, PresenceStatus.OFFLINE)
           }
 
           is WebRtcEvent.ChatMessageReceived -> {
@@ -1593,6 +1669,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           )
         }
         updateListenerDiagnostics()
+        reconcileAllPeerPresences()
       }
       is SignalingEvent.Error -> {
         pendingAutoOfferForWs = false
@@ -1607,6 +1684,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           )
         }
         updateListenerDiagnostics()
+        reconcileAllPeerPresences()
       }
       is SignalingEvent.OfferReceived -> {
         val peerKey = event.fromPeerId.ifBlank { WebRtcEngine.DEFAULT_PEER_KEY }
@@ -2001,8 +2079,10 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           is MeshSignalEvent.RelayStateChanged -> {
             updateListenerDiagnostics()
             if (event.connectedCount > 0 && _uiState.value.isUnlocked) {
-              flushPendingOutgoingMessages()
+              flushPendingOutgoingMessages(flushFiles = webRtcEngine.isDataChannelOpenForTarget(null))
               triggerPendingQueuePairing()
+            } else if (event.connectedCount == 0) {
+              reconcileAllPeerPresences()
             }
           }
 
@@ -2120,7 +2200,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         ),
         secondary = mergedDisk,
       )
-      val (cleanedMergedConvs, cleanedMergedMsgs, expiredFilesOnUnlock) = stripExpiredMessages(
+      val (cleanedMergedConvsRaw, cleanedMergedMsgs, expiredFilesOnUnlock) = stripExpiredMessages(
         conversations = mergedSnapshot.conversations,
         messagesByConversation = mergedSnapshot.messagesByConversation,
         nowMillis = System.currentTimeMillis(),
@@ -2129,7 +2209,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         deleteAttachmentFilesAsync(expiredFilesOnUnlock)
       }
 
-      var updatedConvs = cleanedMergedConvs
+      var updatedConvs = resetTransientPresenceToOfflineIfNotLive(cleanedMergedConvsRaw)
       var updatedMsgs = cleanedMergedMsgs
 
       if (updatedConvs.isEmpty()) {
@@ -2270,17 +2350,12 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         connectWebSocket()
       }
       updateListenerDiagnostics()
+      if (isAppInForeground) {
+        startPresenceWatchdogIfNeeded()
+      }
       hydratePendingOutgoingQueue(updatedMsgs)
       triggerPendingQueuePairing()
-      flushPendingTextMessages()
-      engineScope.launch(Dispatchers.IO) {
-        if (pendingMessageRepo.getPendingFileMessages().isNotEmpty()) {
-          delay(2_500L)
-          if (_uiState.value.isUnlocked) {
-            flushPendingFileMessages(countClosedChannelAsFailure = true)
-          }
-        }
-      }
+      flushPendingOutgoingMessages(flushFiles = webRtcEngine.isDataChannelOpenForTarget(null))
       persistWorkspaceAsync()
     }
   }
@@ -2315,6 +2390,10 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     statusBannerDismissJob = null
     localTypingIdleJob?.cancel()
     localTypingIdleJob = null
+    disappearingCleanupJob?.cancel()
+    disappearingCleanupJob = null
+    presenceWatchdogJob?.cancel()
+    presenceWatchdogJob = null
     lastTypingSentAtMillis = 0L
     lastTypingSentConvId = ""
     remoteTypingExpiryJobs.values.forEach { it.cancel() }
@@ -2329,6 +2408,8 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     activeFileTransferJobs.values.forEach { it.cancel() }
     activeFileTransferJobs.clear()
     pendingAttachmentBytesCache.clear()
+    pendingOutgoingQueue.clear()
+    lastPeerActivityMillis.clear()
     pendingAutoOfferPeers.clear()
     autoPairingInFlight.clear()
     pendingMeshTargetPeerId = ""
@@ -2456,15 +2537,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   }
 
   private fun isGenericPeerDisplayName(name: String): Boolean {
-    val clean = name.trim()
-    return clean.isBlank() ||
-      clean.equals("Kaiba Peer", ignoreCase = true) ||
-      clean.equals("Connected Peer", ignoreCase = true) ||
-      clean.equals("Kaiba Cell", ignoreCase = true) ||
-      clean.equals("LAN Peer", ignoreCase = true) ||
-      clean == "طرف متصل" ||
-      clean == "نظير Kaiba Cell" ||
-      clean == "نظير LAN"
+    return CallerDisplayNameResolver.isNonCustomDisplayName(name)
   }
 
   private fun upsertContactImmediateAndPersist(
@@ -2589,10 +2662,19 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
   }
 
   fun setAppForeground(inForeground: Boolean) {
+    val changed = isAppInForeground != inForeground
     isAppInForeground = inForeground
     (appContext as? com.example.KaibaCellApplication)?.isAppInForeground = inForeground
     val state = _uiState.value
     if (inForeground) {
+      lanDiscovery.setBackgroundIdle(false)
+      meshSignaling.setBackgroundIdle(false)
+      wsTransport.setBackgroundIdle(false)
+      if (state.isUnlocked) {
+        startDisappearingMessagesCleanupJob()
+        startPresenceWatchdogIfNeeded()
+        reconcileAllPeerPresences()
+      }
       purgeExpiredMessagesNow()
       refreshNotificationPermission()
       val activeId = state.activeConversationId
@@ -2600,9 +2682,64 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         markConversationIncomingMessagesAsRead(activeId)
         ensureAutoPairingForConversation(activeId)
       }
+      evaluateBackgroundPowerState()
     } else if (state.isUnlocked) {
-      NativeBackgroundBridge.startKeepAlive(appContext, state.displayName)
+      if (changed) {
+        NativeBackgroundBridge.startKeepAlive(appContext, state.displayName)
+      }
+      evaluateBackgroundPowerState()
       ensureStartedInBackground()
+    } else {
+      evaluateBackgroundPowerState()
+    }
+  }
+
+  fun onScreenOffIdleCheck() {
+    if (!hasActiveBackgroundWork()) {
+      evaluateBackgroundPowerState()
+    }
+  }
+
+  fun evaluateBackgroundPowerState() {
+    val state = _uiState.value
+    val hasActiveCall = isCallInProgress() || webRtcEngine.isCallActive
+    val hasActiveTransfer = hasActiveFileTransfer()
+    val hasActiveWork = hasActiveCall || hasActiveTransfer
+
+    NativeBackgroundBridge.updateTaskState(
+      context = appContext,
+      inForeground = isAppInForeground,
+      hasActiveCall = hasActiveCall,
+      hasActiveTransfer = hasActiveTransfer,
+      displayName = state.displayName,
+    )
+
+    if (!isAppInForeground && !hasActiveWork) {
+      // Idle in background with no active call or file transfer: aggressively throttle timers/UDP/WebRTC
+      lanDiscovery.setBackgroundIdle(true)
+      disappearingCleanupJob?.cancel()
+      disappearingCleanupJob = null
+      presenceWatchdogJob?.cancel()
+      presenceWatchdogJob = null
+      meshSignaling.setBackgroundIdle(true)
+      wsTransport.setBackgroundIdle(true)
+      engineScope.launch(mediaDispatcher) {
+        if (!isAppInForeground && !hasActiveBackgroundWork()) {
+          webRtcEngine.releaseIdleResourcesForBackground()
+        }
+      }
+    } else {
+      meshSignaling.setBackgroundIdle(false)
+      wsTransport.setBackgroundIdle(false)
+      if (isAppInForeground) {
+        lanDiscovery.setBackgroundIdle(false)
+        if (state.isUnlocked && disappearingCleanupJob?.isActive != true) {
+          startDisappearingMessagesCleanupJob()
+        }
+        if (state.isUnlocked && presenceWatchdogJob?.isActive != true) {
+          startPresenceWatchdogIfNeeded()
+        }
+      }
     }
   }
 
@@ -3015,6 +3152,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     }
     currentState.messagesByConversation[convId].orEmpty().forEach {
       pendingAttachmentBytesCache.remove(it.id)
+      pendingOutgoingQueue.remove(it.id)
     }
     roomConversationsCache.remove(convId)
     engineScope.launch(Dispatchers.IO) {
@@ -3039,6 +3177,66 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     persistWorkspaceAsync()
   }
 
+  fun togglePinConversation(conversationId: String) {
+    var nextPinned: Boolean? = null
+    _uiState.update { state ->
+      val updated = state.conversations.map { conv ->
+        if (conv.id == conversationId) {
+          val toggled = !conv.isPinned
+          nextPinned = toggled
+          conv.copy(isPinned = toggled)
+        } else conv
+      }
+      if (nextPinned == null) return@update state
+      val sorted = sortConversations(updated)
+      sorted.firstOrNull { it.id == conversationId }?.let { roomConversationsCache[it.id] = it }
+      state.copy(conversations = sorted)
+    }
+    val pinned = nextPinned ?: return
+    engineScope.launch(Dispatchers.IO) {
+      conversationRepo.setPinned(conversationId, pinned)
+      persistWorkspaceImmediate()
+    }
+  }
+
+  fun markAllConversationsAsRead() {
+    val ackQueue = mutableListOf<Pair<String, ChatMessage>>()
+    _uiState.update { state ->
+      ackQueue.clear()
+      val updatedMessages = state.messagesByConversation.mapValues { (convId, list) ->
+        list.map { msg ->
+          if (!msg.isLocal && !msg.isSystem && msg.deliveryState != MessageDeliveryState.READ) {
+            ackQueue += (convId to msg)
+            msg.copy(deliveryState = MessageDeliveryState.READ)
+          } else msg
+        }
+      }
+      val updatedConversations = state.conversations.map { conv ->
+        val cleared = if (conv.unreadCount != 0) conv.copy(unreadCount = 0) else conv
+        roomConversationsCache[cleared.id] = cleared
+        cleared
+      }
+      state.copy(
+        conversations = updatedConversations,
+        messagesByConversation = updatedMessages,
+        activeMessageBanner = null,
+        unreadAnchorMessageId = null,
+      )
+    }
+    ackQueue.forEach { (convId, msg) ->
+      sendMessageAckSignals(
+        conversationId = convId,
+        messageId = msg.id,
+        targetPeerId = msg.senderId,
+        isRead = true,
+      )
+    }
+    engineScope.launch(Dispatchers.IO) {
+      conversationRepo.markAllAsRead()
+      persistWorkspaceImmediate()
+    }
+  }
+
   fun toggleMuteActiveConversation() {
     val convId = _uiState.value.activeConversationId ?: return
     _uiState.update { state ->
@@ -3055,6 +3253,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     val convId = _uiState.value.activeConversationId ?: return
     _uiState.value.messagesByConversation[convId].orEmpty().forEach {
       pendingAttachmentBytesCache.remove(it.id)
+      pendingOutgoingQueue.remove(it.id)
     }
     engineScope.launch { pendingMessageRepo.deleteByConversation(convId) }
     _uiState.update { state ->
@@ -3656,6 +3855,11 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         replyingToMessage = if (cur.replyingToMessage?.id == messageId) null else cur.replyingToMessage,
       )
     }
+    pendingAttachmentBytesCache.remove(messageId)
+    pendingOutgoingQueue.remove(messageId)
+    engineScope.launch(Dispatchers.IO) {
+      pendingMessageRepo.deleteByMessageId(messageId)
+    }
     removed.attachment?.localPathOrUri?.takeIf { it.isNotBlank() }?.let { path ->
       deleteAttachmentFilesAsync(listOf(path))
     }
@@ -4031,18 +4235,41 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
 
   private fun startDisappearingMessagesCleanupJob() {
     disappearingCleanupJob?.cancel()
-    disappearingCleanupJob = engineScope.launch(Dispatchers.Default) {
-      while (isActive) {
-        purgeExpiredMessagesNow()
-        delay(10_000L)
+    if (!isAppInForeground && !hasActiveBackgroundWork()) {
+      disappearingCleanupJob = null
+      return
+    }
+    disappearingCleanupJob = engineScope.launch(Dispatchers.IO) {
+      while (isActive && (isAppInForeground || hasActiveBackgroundWork())) {
+        purgeExpiredMessagesInternal(System.currentTimeMillis())
+        delay(30_000L)
       }
+      disappearingCleanupJob = null
     }
   }
 
-  private fun purgeExpiredMessagesNow(nowMillis: Long = System.currentTimeMillis()) {
+  fun purgeExpiredMessagesNow(nowMillis: Long = System.currentTimeMillis()) {
+    engineScope.launch(Dispatchers.IO) {
+      purgeExpiredMessagesInternal(nowMillis)
+    }
+  }
+
+  private suspend fun purgeExpiredMessagesInternal(nowMillis: Long) {
     val removedFiles = mutableListOf<String>()
+    val expiredMessageIds = mutableListOf<String>()
     var changed = false
     _uiState.update { state ->
+      changed = false
+      removedFiles.clear()
+      expiredMessageIds.clear()
+      state.messagesByConversation.values.forEach { list ->
+        list.forEach { msg ->
+          val exp = msg.expiryTimeMillis
+          if (exp != null && exp <= nowMillis) {
+            expiredMessageIds.add(msg.id)
+          }
+        }
+      }
       val (nextConvs, nextMsgs, files) = stripExpiredMessages(
         conversations = state.conversations,
         messagesByConversation = state.messagesByConversation,
@@ -4058,16 +4285,22 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         activeReply.expiryTimeMillis != null &&
         activeReply.expiryTimeMillis <= nowMillis
       state.copy(
-        conversations = nextConvs,
+        conversations = sortConversations(nextConvs),
         messagesByConversation = nextMsgs,
         replyingToMessage = if (clearReply) null else activeReply,
       )
     }
     if (changed) {
-      if (removedFiles.isNotEmpty()) {
-        deleteAttachmentFilesAsync(removedFiles)
+      removedFiles.forEach { raw ->
+        if (!raw.startsWith("content://") && !raw.startsWith("file://")) {
+          runCatching { File(raw).delete() }
+        }
       }
-      persistWorkspaceAsync()
+      expiredMessageIds.forEach { msgId ->
+        pendingOutgoingQueue.remove(msgId)
+        pendingMessageRepo.deleteByMessageId(msgId)
+      }
+      persistWorkspaceImmediate()
     }
   }
 
@@ -4166,23 +4399,23 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       if (isFlushingTextOutgoing.get()) {
         pendingTextFlushRequested.set(true)
       }
+      val pendingEntity = PendingMessageEntity(
+        messageId = id,
+        conversationId = convId,
+        senderId = senderId,
+        senderName = senderName,
+        subscriberId = subId,
+        text = text,
+        timestampMillis = now,
+        replyToId = reply?.id,
+        replyToSender = reply?.senderName,
+        replyToPreview = replyPreview,
+        isAttachment = false,
+        status = PendingMessageEntity.STATUS_PENDING,
+      )
+      pendingOutgoingQueue[id] = pendingEntity
       engineScope.launch {
-        pendingMessageRepo.enqueuePending(
-          PendingMessageEntity(
-            messageId = id,
-            conversationId = convId,
-            senderId = senderId,
-            senderName = senderName,
-            subscriberId = subId,
-            text = text,
-            timestampMillis = now,
-            replyToId = reply?.id,
-            replyToSender = reply?.senderName,
-            replyToPreview = replyPreview,
-            isAttachment = false,
-            status = PendingMessageEntity.STATUS_PENDING,
-          )
-        )
+        pendingMessageRepo.enqueuePending(pendingEntity)
       }
     }
     if (!sentOverDc) {
@@ -4572,19 +4805,40 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     return resultAdded
   }
 
+  private suspend fun enqueuePendingOutgoingItem(entity: PendingMessageEntity) {
+    pendingOutgoingQueue[entity.messageId] = entity
+    pendingMessageRepo.enqueuePending(entity)
+  }
+
   private suspend fun updateOutgoingMessageDeliveryState(
     messageId: String,
     conversationId: String,
     newState: MessageDeliveryState,
+    failureReason: String? = null,
+    clearFailureReason: Boolean = false,
+    updatedAttachment: AttachmentInfo? = null,
   ) {
     var updated = false
     _uiState.update { current ->
       val list = current.messagesByConversation[conversationId].orEmpty()
       if (list.isEmpty()) return@update current
       val nextList = list.map { msg ->
-        if (msg.id == messageId && msg.deliveryState != newState) {
-          updated = true
-          msg.copy(deliveryState = newState)
+        if (msg.id == messageId) {
+          val nextFailure = when {
+            failureReason != null -> failureReason
+            clearFailureReason -> null
+            newState != MessageDeliveryState.FAILED -> null
+            else -> msg.failureReason
+          }
+          val nextAttachment = updatedAttachment ?: msg.attachment
+          if (msg.deliveryState != newState || msg.failureReason != nextFailure || msg.attachment != nextAttachment) {
+            updated = true
+            msg.copy(
+              deliveryState = newState,
+              failureReason = nextFailure,
+              attachment = nextAttachment,
+            )
+          } else msg
         } else msg
       }
       if (!updated) current else current.copy(
@@ -4596,7 +4850,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     }
   }
 
-  private suspend fun dispatchSingleFileOverOpenChannel(
+  private suspend fun dispatchSingleFileWithOutcome(
     messageId: String,
     conversationId: String,
     senderId: String,
@@ -4611,15 +4865,15 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     timestampMillis: Long,
     targetPeerKey: String?,
     isViewOnce: Boolean,
-  ): Boolean {
+  ): FileTransferOutcome {
     if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
-      return false
+      return FileTransferOutcome.CHANNEL_NOT_OPEN
     }
     return fileTransferSemaphore.withPermit {
       if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
-        return@withPermit false
+        return@withPermit FileTransferOutcome.CHANNEL_NOT_OPEN
       }
-      val completed = withTimeoutOrNull(FILE_SEND_TIMEOUT_MS) {
+      val outcome = withTimeoutOrNull(FILE_SEND_TIMEOUT_MS) {
         if (!isVoiceNote) {
           val metaSent = webRtcEngine.sendFileMetadataOffer(
             messageId = messageId,
@@ -4636,9 +4890,15 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             targetPeerKey = targetPeerKey,
             isViewOnce = isViewOnce,
           )
-          if (!metaSent) return@withTimeoutOrNull false
+          if (!metaSent) {
+            return@withTimeoutOrNull if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
+              FileTransferOutcome.CHANNEL_NOT_OPEN
+            } else {
+              FileTransferOutcome.FAILED_INTERNAL_OR_SIZE
+            }
+          }
         }
-        webRtcEngine.sendFileOverDataChannel(
+        webRtcEngine.sendFileOverDataChannelWithOutcome(
           messageId = messageId,
           conversationId = conversationId,
           senderId = senderId,
@@ -4656,8 +4916,90 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           timeoutMs = FILE_SEND_TIMEOUT_MS,
         )
       }
-      completed == true
+      outcome ?: if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
+        FileTransferOutcome.CHANNEL_NOT_OPEN
+      } else {
+        FileTransferOutcome.FAILED_INTERNAL_OR_SIZE
+      }
     }
+  }
+
+  private fun launchAttachmentTransfer(
+    entity: PendingMessageEntity,
+    targetPeerKey: String?,
+  ) {
+    val msgId = entity.messageId
+    val convId = entity.conversationId
+    val transferJob = engineScope.launch(Dispatchers.IO) {
+      try {
+        val outcome = dispatchSingleFileWithOutcome(
+          messageId = msgId,
+          conversationId = convId,
+          senderId = entity.senderId,
+          senderName = entity.senderName,
+          fileId = entity.fileId,
+          fileName = entity.fileName,
+          mimeType = entity.mimeType,
+          sizeBytes = entity.sizeBytes,
+          localPathOrUri = entity.localPathOrUri,
+          isVoiceNote = entity.isVoiceNote,
+          durationSeconds = entity.durationSeconds,
+          timestampMillis = entity.timestampMillis,
+          targetPeerKey = targetPeerKey,
+          isViewOnce = entity.isViewOnce,
+        )
+        when (outcome) {
+          FileTransferOutcome.SENT -> {
+            pendingOutgoingQueue.remove(msgId)
+            pendingMessageRepo.updateStatus(msgId, PendingMessageEntity.STATUS_SENT)
+            updateOutgoingMessageDeliveryState(
+              messageId = msgId,
+              conversationId = convId,
+              newState = MessageDeliveryState.SENT,
+              clearFailureReason = true,
+            )
+          }
+          FileTransferOutcome.CHANNEL_NOT_OPEN -> {
+            val queued = entity.copy(
+              status = PendingMessageEntity.STATUS_PENDING,
+              failureReason = null,
+            )
+            enqueuePendingOutgoingItem(queued)
+            updateOutgoingMessageDeliveryState(
+              messageId = msgId,
+              conversationId = convId,
+              newState = MessageDeliveryState.PENDING,
+              clearFailureReason = true,
+            )
+            withContext(Dispatchers.Main.immediate) {
+              ensureAutoPairingForConversation(convId)
+            }
+          }
+          FileTransferOutcome.FAILED_INTERNAL_OR_SIZE -> {
+            val errHint = stringsFor(_uiState.value.appLanguage).extra.fileSendFailedRetryHint
+            pendingOutgoingQueue.remove(msgId)
+            pendingMessageRepo.updateStatusAndFailure(
+              messageId = msgId,
+              status = PendingMessageEntity.STATUS_FAILED,
+              retryCount = entity.retryCount + 1,
+              failureReason = errHint,
+            )
+            updateOutgoingMessageDeliveryState(
+              messageId = msgId,
+              conversationId = convId,
+              newState = MessageDeliveryState.FAILED,
+              failureReason = errHint,
+            )
+            setStatusBanner(errHint)
+          }
+        }
+      } finally {
+        activeFileTransferJobs.remove(msgId)
+        evaluateBackgroundPowerState()
+      }
+    }
+    activeFileTransferJobs[msgId] = transferJob
+    evaluateBackgroundPowerState()
   }
 
   fun sendFileAttachment(uri: Uri, isViewOnce: Boolean = false) {
@@ -4667,38 +5009,83 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       ?: return
     val targetPeerKey = directTargetPeerKey(convId)
 
-    // 1. التحقق من أن DataChannel في حالة OPEN بالفعل قبل الإرسال؛ وإلا لا نضيف للطابور ونظهر خطأ
-    if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
-      setStatusBanner(
-        if (isEnglish()) {
-          "Connection channel is not open. Make sure the peer is connected and try again."
-        } else {
-          "قناة الاتصال غير مفتوحة حالياً. تأكد من اتصال الطرف الآخر ثم أعد المحاولة."
-        }
-      )
-      ensureAutoPairingForConversation(convId)
-      return
-    }
-
     engineScope.launch(Dispatchers.IO) {
-      val info = workspaceRepo.copyUriToLocalAttachmentInfo(uri, isViewOnce = isViewOnce) ?: run {
-        setStatusBanner(
-          if (isEnglish()) "Could not read selected file or it exceeds 20 MB limit"
-          else "تعذر قراءة الملف المحدد أو يتجاوز الحد الأقصى (20 ميجابايت)"
+      val info = workspaceRepo.copyUriToLocalAttachmentInfo(uri, isViewOnce = isViewOnce)
+      if (info == null) {
+        val (rawName, rawMime, rawSize) = workspaceRepo.inspectUriMetadata(uri)
+        val errHint = stringsFor(_uiState.value.appLanguage).extra.fileSendFailedRetryHint
+        val msgId = UUID.randomUUID().toString()
+        val attId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val curState = _uiState.value
+        val senderId = curState.myPeerId
+        val senderName = curState.displayName
+        val subscriberId = curState.currentSubscriberCode
+        val placeholderAtt = AttachmentInfo(
+          id = attId,
+          fileName = rawName,
+          mimeType = rawMime,
+          sizeBytes = rawSize,
+          localPathOrUri = uri.toString(),
+          isVoiceNote = false,
+          isDownloaded = false,
+          senderPeerId = senderId,
+          isViewOnce = false,
+          isOpened = false,
         )
+        val failedMsg = ChatMessage(
+          id = msgId,
+          conversationId = convId,
+          senderId = senderId,
+          senderName = senderName,
+          text = rawName,
+          timestampMillis = now,
+          isLocal = true,
+          deliveryState = MessageDeliveryState.FAILED,
+          attachment = placeholderAtt,
+          expiryTimeMillis = computeExpiryForConversation(convId, now),
+          failureReason = errHint,
+        )
+        appendMessageToConversation(
+          convId,
+          failedMsg,
+          previewOverride = formatAttachmentKindLabel(
+            fileName = rawName,
+            mimeType = rawMime,
+            isVoiceNote = false,
+            isViewOnce = false,
+            isArabic = !isEnglish(),
+          ),
+        )
+        pendingMessageRepo.enqueuePending(
+          PendingMessageEntity(
+            messageId = msgId,
+            conversationId = convId,
+            senderId = senderId,
+            senderName = senderName,
+            subscriberId = subscriberId,
+            text = failedMsg.text,
+            timestampMillis = now,
+            isAttachment = true,
+            fileId = attId,
+            fileName = rawName,
+            mimeType = rawMime,
+            sizeBytes = rawSize,
+            localPathOrUri = uri.toString(),
+            isVoiceNote = false,
+            durationSeconds = 0L,
+            isViewOnce = false,
+            status = PendingMessageEntity.STATUS_FAILED,
+            retryCount = 1,
+            failureReason = errHint,
+          )
+        )
+        setStatusBanner(errHint)
         return@launch
       }
-      if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
-        setStatusBanner(
-          if (isEnglish()) {
-            "Connection channel is not open. File was not queued."
-          } else {
-            "قناة الاتصال غير مفتوحة حالياً. تعذر إرسال الملف."
-          }
-        )
-        return@launch
-      }
+
       val effectiveViewOnce = isViewOnce && info.mimeType.startsWith("image/")
+      val channelOpenNow = webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)
       val msgId = UUID.randomUUID().toString()
       val now = System.currentTimeMillis()
       val senderId = _uiState.value.myPeerId
@@ -4714,7 +5101,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         } else info.fileName,
         timestampMillis = now,
         isLocal = true,
-        deliveryState = MessageDeliveryState.SENDING,
+        deliveryState = if (channelOpenNow) MessageDeliveryState.SENDING else MessageDeliveryState.PENDING,
         attachment = info.copy(
           isDownloaded = true,
           senderPeerId = senderId,
@@ -4738,63 +5125,36 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
           )
         },
       )
-      pendingMessageRepo.enqueuePending(
-        PendingMessageEntity(
-          messageId = msgId,
-          conversationId = convId,
-          senderId = senderId,
-          senderName = senderName,
-          subscriberId = subscriberId,
-          text = msg.text,
-          timestampMillis = now,
-          isAttachment = true,
-          fileId = info.id,
-          fileName = info.fileName,
-          mimeType = info.mimeType,
-          sizeBytes = info.sizeBytes,
-          localPathOrUri = info.localPathOrUri,
-          isVoiceNote = false,
-          durationSeconds = 0L,
-          isViewOnce = effectiveViewOnce,
-          status = PendingMessageEntity.STATUS_SENDING,
-          retryCount = 0,
-        )
+      val pendingEntity = PendingMessageEntity(
+        messageId = msgId,
+        conversationId = convId,
+        senderId = senderId,
+        senderName = senderName,
+        subscriberId = subscriberId,
+        text = msg.text,
+        timestampMillis = now,
+        isAttachment = true,
+        fileId = info.id,
+        fileName = info.fileName,
+        mimeType = info.mimeType,
+        sizeBytes = info.sizeBytes,
+        localPathOrUri = info.localPathOrUri,
+        isVoiceNote = false,
+        durationSeconds = 0L,
+        isViewOnce = effectiveViewOnce,
+        status = if (channelOpenNow) PendingMessageEntity.STATUS_SENDING else PendingMessageEntity.STATUS_PENDING,
+        retryCount = 0,
+        failureReason = null,
       )
+      enqueuePendingOutgoingItem(pendingEntity)
 
-      val transferJob = engineScope.launch(Dispatchers.IO) {
-        try {
-          val sent = dispatchSingleFileOverOpenChannel(
-            messageId = msgId,
-            conversationId = convId,
-            senderId = senderId,
-            senderName = senderName,
-            fileId = info.id,
-            fileName = info.fileName,
-            mimeType = info.mimeType,
-            sizeBytes = info.sizeBytes,
-            localPathOrUri = info.localPathOrUri,
-            isVoiceNote = false,
-            durationSeconds = 0L,
-            timestampMillis = now,
-            targetPeerKey = targetPeerKey,
-            isViewOnce = effectiveViewOnce,
-          )
-          if (sent) {
-            pendingMessageRepo.updateStatus(msgId, PendingMessageEntity.STATUS_SENT)
-            updateOutgoingMessageDeliveryState(msgId, convId, MessageDeliveryState.SENT)
-          } else {
-            pendingMessageRepo.updateStatusAndRetry(msgId, PendingMessageEntity.STATUS_FAILED, 1)
-            updateOutgoingMessageDeliveryState(msgId, convId, MessageDeliveryState.FAILED)
-            setStatusBanner(
-              if (isEnglish()) "Failed to send ${info.fileName} (channel closed or timed out)"
-              else "فشل إرسال ${info.fileName} (انتهت المهلة أو انقطع الاتصال)"
-            )
-          }
-        } finally {
-          activeFileTransferJobs.remove(msgId)
+      if (channelOpenNow) {
+        launchAttachmentTransfer(pendingEntity, targetPeerKey)
+      } else {
+        withContext(Dispatchers.Main.immediate) {
+          ensureAutoPairingForConversation(convId)
         }
       }
-      activeFileTransferJobs[msgId] = transferJob
     }
   }
 
@@ -4901,18 +5261,6 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
 
     val (file, durationSec) = recorded
     val targetPeerKey = directTargetPeerKey(convId)
-    if (!webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)) {
-      runCatching { file.delete() }
-      setStatusBanner(
-        if (isEnglish()) {
-          "Connection channel is not open. Voice note was not queued."
-        } else {
-          "قناة الاتصال غير مفتوحة حالياً. تأكد من اتصال الطرف الآخر قبل إرسال الرسالة الصوتية."
-        }
-      )
-      ensureAutoPairingForConversation(convId)
-      return
-    }
 
     engineScope.launch(Dispatchers.IO) {
       val bytes = runCatching {
@@ -4934,7 +5282,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         durationSeconds = durationSec,
       )
       val voiceSizeBytes = bytes.size.toLong()
-      android.util.Log.d("VoiceTest", "Saved local voice note path=${savedInfo.localPathOrUri}, size=$voiceSizeBytes")
+      val channelOpenNow = webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)
       val msgId = UUID.randomUUID().toString()
       val now = System.currentTimeMillis()
       val senderId = _uiState.value.myPeerId
@@ -4948,7 +5296,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         text = if (isEnglish()) "Voice message" else "رسالة صوتية",
         timestampMillis = now,
         isLocal = true,
-        deliveryState = MessageDeliveryState.SENDING,
+        deliveryState = if (channelOpenNow) MessageDeliveryState.SENDING else MessageDeliveryState.PENDING,
         attachment = savedInfo,
         expiryTimeMillis = computeExpiryForConversation(convId, now),
       )
@@ -4957,63 +5305,157 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         msg,
         previewOverride = if (isEnglish()) "Voice message (${durationSec}s)" else "رسالة صوتية (${durationSec} ث)",
       )
-      pendingMessageRepo.enqueuePending(
-        PendingMessageEntity(
-          messageId = msgId,
-          conversationId = convId,
-          senderId = senderId,
-          senderName = senderName,
-          subscriberId = subscriberId,
-          text = msg.text,
-          timestampMillis = now,
-          isAttachment = true,
-          fileId = savedInfo.id,
-          fileName = savedInfo.fileName,
-          mimeType = savedInfo.mimeType,
-          sizeBytes = voiceSizeBytes,
-          localPathOrUri = savedInfo.localPathOrUri,
-          isVoiceNote = true,
-          durationSeconds = durationSec,
-          isViewOnce = false,
-          status = PendingMessageEntity.STATUS_SENDING,
-          retryCount = 0,
-        )
+      val pendingEntity = PendingMessageEntity(
+        messageId = msgId,
+        conversationId = convId,
+        senderId = senderId,
+        senderName = senderName,
+        subscriberId = subscriberId,
+        text = msg.text,
+        timestampMillis = now,
+        isAttachment = true,
+        fileId = savedInfo.id,
+        fileName = savedInfo.fileName,
+        mimeType = savedInfo.mimeType,
+        sizeBytes = voiceSizeBytes,
+        localPathOrUri = savedInfo.localPathOrUri,
+        isVoiceNote = true,
+        durationSeconds = durationSec,
+        isViewOnce = false,
+        status = if (channelOpenNow) PendingMessageEntity.STATUS_SENDING else PendingMessageEntity.STATUS_PENDING,
+        retryCount = 0,
+        failureReason = null,
       )
+      enqueuePendingOutgoingItem(pendingEntity)
 
-      val transferJob = engineScope.launch(Dispatchers.IO) {
-        try {
-          val sent = dispatchSingleFileOverOpenChannel(
-            messageId = msgId,
-            conversationId = convId,
-            senderId = senderId,
-            senderName = senderName,
-            fileId = savedInfo.id,
-            fileName = savedInfo.fileName,
-            mimeType = savedInfo.mimeType,
-            sizeBytes = voiceSizeBytes,
-            localPathOrUri = savedInfo.localPathOrUri,
-            isVoiceNote = true,
-            durationSeconds = durationSec,
-            timestampMillis = now,
-            targetPeerKey = targetPeerKey,
-            isViewOnce = false,
-          )
-          if (sent) {
-            pendingMessageRepo.updateStatus(msgId, PendingMessageEntity.STATUS_SENT)
-            updateOutgoingMessageDeliveryState(msgId, convId, MessageDeliveryState.SENT)
-          } else {
-            pendingMessageRepo.updateStatusAndRetry(msgId, PendingMessageEntity.STATUS_FAILED, 1)
-            updateOutgoingMessageDeliveryState(msgId, convId, MessageDeliveryState.FAILED)
-            setStatusBanner(
-              if (isEnglish()) "Failed to send voice note (channel closed or timed out)"
-              else "فشل إرسال الرسالة الصوتية (انتهت المهلة أو انقطع الاتصال)"
-            )
-          }
-        } finally {
-          activeFileTransferJobs.remove(msgId)
+      if (channelOpenNow) {
+        launchAttachmentTransfer(pendingEntity, targetPeerKey)
+      } else {
+        withContext(Dispatchers.Main.immediate) {
+          ensureAutoPairingForConversation(convId)
         }
       }
-      activeFileTransferJobs[msgId] = transferJob
+    }
+  }
+
+  fun retryOutgoingMessage(messageId: String, conversationId: String) {
+    val state = _uiState.value
+    val msg = state.messagesByConversation[conversationId].orEmpty()
+      .firstOrNull { it.id == messageId && it.isLocal }
+      ?: return
+    if (activeFileTransferJobs.containsKey(messageId)) return
+
+    val att = msg.attachment
+    if (att == null) {
+      val pendingEntity = PendingMessageEntity(
+        messageId = msg.id,
+        conversationId = conversationId,
+        senderId = msg.senderId.ifBlank { state.myPeerId },
+        senderName = msg.senderName.ifBlank { state.displayName },
+        subscriberId = msg.subscriberId.ifBlank { state.currentSubscriberCode },
+        text = msg.text,
+        timestampMillis = msg.timestampMillis,
+        replyToId = msg.replyToId,
+        replyToSender = msg.replyToSender,
+        replyToPreview = msg.replyToPreview,
+        isAttachment = false,
+        status = PendingMessageEntity.STATUS_PENDING,
+        retryCount = 0,
+        failureReason = null,
+      )
+      engineScope.launch(Dispatchers.IO) {
+        updateOutgoingMessageDeliveryState(
+          messageId = msg.id,
+          conversationId = conversationId,
+          newState = MessageDeliveryState.PENDING,
+          clearFailureReason = true,
+        )
+        enqueuePendingOutgoingItem(pendingEntity)
+        flushPendingTextMessages()
+        withContext(Dispatchers.Main.immediate) {
+          ensureAutoPairingForConversation(conversationId)
+        }
+      }
+      return
+    }
+
+    val targetPeerKey = directTargetPeerKey(conversationId)
+    engineScope.launch(Dispatchers.IO) {
+      val errHint = stringsFor(_uiState.value.appLanguage).extra.fileSendFailedRetryHint
+      val resolvedAttachment = if (att.localPathOrUri.startsWith("content://")) {
+        val copied = runCatching {
+          workspaceRepo.copyUriToLocalAttachmentInfo(
+            Uri.parse(att.localPathOrUri),
+            isViewOnce = att.isViewOnce,
+          )
+        }.getOrNull()
+        if (copied == null) {
+          updateOutgoingMessageDeliveryState(
+            messageId = msg.id,
+            conversationId = conversationId,
+            newState = MessageDeliveryState.FAILED,
+            failureReason = errHint,
+          )
+          pendingMessageRepo.updateStatusAndFailure(
+            messageId = msg.id,
+            status = PendingMessageEntity.STATUS_FAILED,
+            retryCount = 1,
+            failureReason = errHint,
+          )
+          setStatusBanner(errHint)
+          return@launch
+        }
+        copied.copy(
+          id = att.id,
+          isDownloaded = true,
+          senderPeerId = att.senderPeerId.ifBlank { _uiState.value.myPeerId },
+          isVoiceNote = att.isVoiceNote,
+          durationSeconds = att.durationSeconds,
+          isViewOnce = att.isViewOnce && copied.mimeType.startsWith("image/"),
+          isOpened = att.isOpened,
+        )
+      } else {
+        att
+      }
+
+      val channelOpenNow = webRtcEngine.isDataChannelOpenForTarget(targetPeerKey)
+      updateOutgoingMessageDeliveryState(
+        messageId = msg.id,
+        conversationId = conversationId,
+        newState = if (channelOpenNow) MessageDeliveryState.SENDING else MessageDeliveryState.PENDING,
+        clearFailureReason = true,
+        updatedAttachment = resolvedAttachment,
+      )
+      val pendingEntity = PendingMessageEntity(
+        messageId = msg.id,
+        conversationId = conversationId,
+        senderId = msg.senderId.ifBlank { _uiState.value.myPeerId },
+        senderName = msg.senderName.ifBlank { _uiState.value.displayName },
+        subscriberId = msg.subscriberId.ifBlank { _uiState.value.currentSubscriberCode },
+        text = msg.text,
+        timestampMillis = msg.timestampMillis,
+        isAttachment = true,
+        fileId = resolvedAttachment.id,
+        fileName = resolvedAttachment.fileName,
+        mimeType = resolvedAttachment.mimeType,
+        sizeBytes = resolvedAttachment.sizeBytes,
+        localPathOrUri = resolvedAttachment.localPathOrUri,
+        isVoiceNote = resolvedAttachment.isVoiceNote,
+        durationSeconds = resolvedAttachment.durationSeconds,
+        isViewOnce = resolvedAttachment.isViewOnce,
+        status = if (channelOpenNow) PendingMessageEntity.STATUS_SENDING else PendingMessageEntity.STATUS_PENDING,
+        retryCount = 0,
+        failureReason = null,
+      )
+      enqueuePendingOutgoingItem(pendingEntity)
+
+      if (channelOpenNow) {
+        launchAttachmentTransfer(pendingEntity, targetPeerKey)
+      } else {
+        withContext(Dispatchers.Main.immediate) {
+          ensureAutoPairingForConversation(conversationId)
+        }
+      }
     }
   }
 
@@ -5515,9 +5957,151 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     return resolvedConvId
   }
 
+  private fun resetTransientPresenceToOfflineIfNotLive(
+    conversations: List<ConversationThread>,
+  ): List<ConversationThread> {
+    val state = _uiState.value
+    val lanIds = state.lanDiscoveredPeers.map { it.peerId.lowercase() }.toSet()
+    return conversations.map { conv ->
+      when (conv.type) {
+        ConversationType.DIRECT -> {
+          val normPeer = normalizeDirectPeerId(conv.peerId)
+          val isLive = normPeer.isNotBlank() && (
+            normPeer in lanIds || webRtcEngine.isPeerDataChannelOpen(conv.peerId)
+            )
+          if (!isLive && conv.presence != PresenceStatus.OFFLINE) {
+            conv.copy(presence = PresenceStatus.OFFLINE)
+          } else if (isLive && conv.presence != PresenceStatus.ONLINE) {
+            conv.copy(presence = PresenceStatus.ONLINE)
+          } else conv
+        }
+        ConversationType.SWARM_GROUP -> {
+          val nextMembers = conv.members.map { member ->
+            val normMember = normalizeDirectPeerId(member.peerId)
+            val isMe = member.peerId.equals(state.myPeerId, ignoreCase = true)
+            val isLive = isMe || (normMember.isNotBlank() && (normMember in lanIds || webRtcEngine.isPeerDataChannelOpen(member.peerId)))
+            if (!isLive && member.presence != PresenceStatus.OFFLINE) {
+              member.copy(presence = PresenceStatus.OFFLINE)
+            } else member
+          }
+          if (nextMembers != conv.members) conv.copy(members = nextMembers) else conv
+        }
+      }
+    }
+  }
+
+  private fun startPresenceWatchdogIfNeeded() {
+    if (presenceWatchdogJob?.isActive == true) return
+    presenceWatchdogJob = engineScope.launch {
+      while (isActive && _uiState.value.isUnlocked && isAppInForeground) {
+        delay(10_000L)
+        reconcileAllPeerPresences()
+      }
+      presenceWatchdogJob = null
+    }
+  }
+
+  private fun reconcileAllPeerPresences() {
+    val state = _uiState.value
+    if (!state.isUnlocked) return
+    val now = System.currentTimeMillis()
+    val lanIds = state.lanDiscoveredPeers.map { it.peerId.lowercase() }.toSet()
+    val hasActiveSignaling = meshSignaling.hasAnyConnectedRelay() ||
+      wsTransport.isConnected ||
+      localWsServer.hasConnectedClients()
+    val updatedDirectConvs = mutableListOf<ConversationThread>()
+    _uiState.update { current ->
+      updatedDirectConvs.clear()
+      val nextConversations = current.conversations.map { conv ->
+        when (conv.type) {
+          ConversationType.DIRECT -> {
+            val normPeer = normalizeDirectPeerId(conv.peerId)
+            if (normPeer.isBlank()) {
+              conv
+            } else {
+              val isLan = normPeer in lanIds
+              val isDcOpen = webRtcEngine.isPeerDataChannelOpen(conv.peerId)
+              val lastActivity = lastPeerActivityMillis[normPeer] ?: 0L
+              val effectivePresence = PresenceLivenessPolicy.evaluateEffectivePresence(
+                currentPresence = conv.presence,
+                isDataChannelOpen = isDcOpen,
+                isOnLan = isLan,
+                hasActiveSignalingTransport = hasActiveSignaling,
+                lastActivityAtMs = lastActivity,
+                nowMs = now,
+              )
+              if (effectivePresence != conv.presence) {
+                conv.copy(presence = effectivePresence).also { updatedDirectConvs += it }
+              } else conv
+            }
+          }
+          ConversationType.SWARM_GROUP -> {
+            var membersChanged = false
+            val nextMembers = conv.members.map { member ->
+              if (member.peerId.equals(current.myPeerId, ignoreCase = true)) {
+                member
+              } else {
+                val normMember = normalizeDirectPeerId(member.peerId)
+                val isLan = normMember in lanIds
+                val isDcOpen = webRtcEngine.isPeerDataChannelOpen(member.peerId)
+                val lastActivity = lastPeerActivityMillis[normMember] ?: 0L
+                val effectivePresence = PresenceLivenessPolicy.evaluateEffectivePresence(
+                  currentPresence = member.presence,
+                  isDataChannelOpen = isDcOpen,
+                  isOnLan = isLan,
+                  hasActiveSignalingTransport = hasActiveSignaling,
+                  lastActivityAtMs = lastActivity,
+                  nowMs = now,
+                )
+                if (effectivePresence != member.presence) {
+                  membersChanged = true
+                  member.copy(presence = effectivePresence)
+                } else member
+              }
+            }
+            if (membersChanged) conv.copy(members = nextMembers) else conv
+          }
+        }
+      }
+      val nextContacts = current.contacts.map { contact ->
+        val normContact = normalizeDirectPeerId(contact.peerId)
+        val isLan = normContact in lanIds
+        val isDcOpen = webRtcEngine.isPeerDataChannelOpen(contact.peerId)
+        val lastActivity = lastPeerActivityMillis[normContact] ?: 0L
+        val effectivePresence = PresenceLivenessPolicy.evaluateEffectivePresence(
+          currentPresence = contact.presence,
+          isDataChannelOpen = isDcOpen,
+          isOnLan = isLan,
+          hasActiveSignalingTransport = hasActiveSignaling,
+          lastActivityAtMs = lastActivity,
+          nowMs = now,
+        )
+        if (effectivePresence != contact.presence) {
+          contact.copy(presence = effectivePresence)
+        } else contact
+      }
+      if (nextConversations == current.conversations && nextContacts == current.contacts) {
+        current
+      } else {
+        current.copy(conversations = nextConversations, contacts = nextContacts)
+      }
+    }
+    if (updatedDirectConvs.isNotEmpty()) {
+      updatedDirectConvs.forEach { roomConversationsCache[it.id] = it }
+      engineScope.launch(Dispatchers.IO) {
+        conversationRepo.upsertConversations(updatedDirectConvs)
+      }
+    }
+  }
+
   private fun updatePeerPresence(peerKeyOrId: String, presence: PresenceStatus) {
     val normalized = normalizeDirectPeerId(peerKeyOrId)
     if (normalized.isBlank() || normalized == WebRtcEngine.DEFAULT_PEER_KEY) return
+    if (presence == PresenceStatus.ONLINE) {
+      lastPeerActivityMillis[normalized] = System.currentTimeMillis()
+    } else if (presence == PresenceStatus.OFFLINE) {
+      lastPeerActivityMillis.remove(normalized)
+    }
     val updatedDirectConvs = mutableListOf<ConversationThread>()
     _uiState.update { state ->
       updatedDirectConvs.clear()
@@ -5603,15 +6187,17 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       shouldAlertStatusBar = isNotifiable && !isVisibleInChat
       shouldShowInAppBanner = isNotifiable && foregroundNow && !isVisibleInChat
 
-      val updatedConvs = state.conversations.map { conv ->
-        if (conv.id == conversationId) {
-          conv.copy(
-            lastMessagePreview = previewText,
-            lastTimestampMillis = message.timestampMillis,
-            unreadCount = if (isVisibleInChat || message.isLocal) conv.unreadCount else conv.unreadCount + 1,
-          )
-        } else conv
-      }.sortedByDescending { it.lastTimestampMillis }
+      val updatedConvs = sortConversations(
+        state.conversations.map { conv ->
+          if (conv.id == conversationId) {
+            conv.copy(
+              lastMessagePreview = previewText,
+              lastTimestampMillis = message.timestampMillis,
+              unreadCount = if (isVisibleInChat || message.isLocal) conv.unreadCount else conv.unreadCount + 1,
+            )
+          } else conv
+        }
+      )
 
       val nextBanner = if (shouldShowInAppBanner) {
         InAppMessageBanner(
@@ -6281,135 +6867,181 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         meshTargetPublicKeys[member.peerId] = member.publicKey
       }
     }
-    if (fromPeerId.isNotBlank() && fromPeerId != WebRtcEngine.DEFAULT_PEER_KEY) {
-      upsertContactImmediateAndPersist(
-        peer = DecentralizedPeer(
-          peerId = fromPeerId,
-          displayName = callerName.ifBlank { if (isEnglish()) "Connected Peer" else "طرف متصل" },
-          publicKeyBase64 = fromPublicKey,
-          isTrusted = true,
-          presence = PresenceStatus.ONLINE,
-        ),
-        isAutoAdd = true,
-      )
-    }
 
-    val resolvedConvId = conversationId.takeIf { it.isNotBlank() }
-      ?: if (fromPeerId.isNotBlank() && fromPeerId != WebRtcEngine.DEFAULT_PEER_KEY) {
-        ensureDirectConversation(fromPeerId, callerName, PresenceStatus.ONLINE)
-      } else {
-        state.activeConversationId.orEmpty()
+    if (callId.isNotBlank()) {
+      if (state.incomingCallPrompt?.callId == callId || state.callState.pendingCallId == callId) {
+        return
       }
-    if (fromPeerId.isNotBlank() && resolvedConvId.isNotBlank()) {
-      peerOfferConversationMap[fromPeerId] = resolvedConvId
+      if (!inFlightInviteCallIds.add(callId)) {
+        return
+      }
     }
 
-    val currentLifecycle = state.callState.lifecycleState
-    if (callId.isNotBlank() &&
-      (state.incomingCallPrompt?.callId == callId || state.callState.pendingCallId == callId)
-    ) {
-      return
-    }
+    engineScope.launch(Dispatchers.IO) {
+      try {
+        val cleanPeer = fromPeerId.trim()
+        val normalizedPeer = normalizeDirectPeerId(cleanPeer)
+        val roomConv = when {
+          normalizedPeer.isNotBlank() && !normalizedPeer.equals(WebRtcEngine.DEFAULT_PEER_KEY, ignoreCase = true) ->
+            conversationRepo.findDirectConversationByPeerId(normalizedPeer)
+          conversationId.isNotBlank() -> conversationRepo.findById(conversationId)
+          else -> null
+        }
 
-    if (currentLifecycle != CallLifecycleState.IDLE) {
-      sendCallDeclineSignals(callId, resolvedConvId, fromPeerId, reason = "busy")
-      if (resolvedConvId.isNotBlank()) {
-        appendSystemEvent(
-          resolvedConvId,
-          if (isEnglish()) "Missed call while busy from «$callerName»" else "مكالمة فائتة أثناء الانشغال من «$callerName»",
+        val latestState = _uiState.value
+        val memDirectConv = latestState.conversations.firstOrNull {
+          it.type == ConversationType.DIRECT &&
+            normalizedPeer.isNotBlank() &&
+            normalizeDirectPeerId(it.peerId).equals(normalizedPeer, ignoreCase = true)
+        }
+        val memTargetConv = conversationId.takeIf { it.isNotBlank() }?.let { id ->
+          latestState.conversations.firstOrNull { it.id == id }
+        }
+        val roomSavedTitle = roomConv?.takeIf { it.type == ConversationType.DIRECT }?.title
+          ?: memDirectConv?.title
+          ?: memTargetConv?.takeIf { it.type == ConversationType.DIRECT }?.title
+        val contactSavedName = latestState.contacts.firstOrNull {
+          it.peerId.equals(cleanPeer, ignoreCase = true)
+        }?.displayName
+
+        val resolvedCallerName = CallerDisplayNameResolver.selectBestCallerName(
+          roomSavedTitle = roomSavedTitle,
+          contactSavedName = contactSavedName,
+          signalingCallerName = callerName,
+          peerId = cleanPeer,
         )
-      }
-      return
-    }
 
-    mediaActivationJob?.cancel()
-    mediaActivationJob = null
-    val hasExternalSignaling = meshSignaling.hasAnyConnectedRelay() ||
-      wsTransport.isConnected ||
-      localWsServer.hasConnectedClients() ||
-      (fromPeerId.isNotBlank() && state.lanDiscoveredPeers.any { it.peerId.equals(fromPeerId, ignoreCase = true) })
-    val dcOpenForCaller = fromPeerId.isNotBlank() && webRtcEngine.isPeerDataChannelOpen(fromPeerId)
-    if (hasExternalSignaling || !dcOpenForCaller) {
-      webRtcEngine.resetForNewCall(
-        peerKey = fromPeerId.takeIf { it.isNotBlank() && it != WebRtcEngine.DEFAULT_PEER_KEY },
-        forIncomingRing = true,
-      )
-    } else {
-      webRtcEngine.resetUnhealthyPeerSessions()
-      webRtcEngine.stopVideo()
-      webRtcEngine.stopAudio(resetRouting = false)
-      webRtcEngine.prepareAudioForRinging()
-    }
+        if (cleanPeer.isNotBlank() && cleanPeer != WebRtcEngine.DEFAULT_PEER_KEY) {
+          upsertContactImmediateAndPersist(
+            peer = DecentralizedPeer(
+              peerId = cleanPeer,
+              displayName = resolvedCallerName,
+              publicKeyBase64 = fromPublicKey,
+              isTrusted = true,
+              presence = PresenceStatus.ONLINE,
+            ),
+            isAutoAdd = true,
+          )
+        }
 
-    val conv = state.conversations.firstOrNull { it.id == resolvedConvId }
-    val resolvedGroupTitle = groupTitle.ifBlank {
-      if (conv?.type == ConversationType.SWARM_GROUP) conv.title else ""
-    }
-    val resolvedCallerName = callerName.ifBlank {
-      state.contacts.firstOrNull { it.peerId.equals(fromPeerId, ignoreCase = true) }?.displayName
-        ?: conv?.title?.takeIf { conv.type == ConversationType.DIRECT }
-        ?: "Kaiba Cell"
-    }
-    val resolvedCallId = callId.ifBlank { UUID.randomUUID().toString() }
-    if (rosterParticipants.isNotEmpty()) {
-      pendingCallRosters[resolvedCallId] = rosterParticipants
-    }
-    val isGroup = resolvedGroupTitle.isNotBlank() ||
-      conv?.type == ConversationType.SWARM_GROUP ||
-      rosterParticipants.size > 2
+        val resolvedConvId = conversationId.takeIf { it.isNotBlank() }
+          ?: if (cleanPeer.isNotBlank() && cleanPeer != WebRtcEngine.DEFAULT_PEER_KEY) {
+            ensureDirectConversationInDb(cleanPeer, resolvedCallerName, PresenceStatus.ONLINE)
+          } else {
+            latestState.activeConversationId.orEmpty()
+          }
+        if (cleanPeer.isNotBlank() && resolvedConvId.isNotBlank()) {
+          peerOfferConversationMap[cleanPeer] = resolvedConvId
+        }
 
-    val prompt = IncomingCallPrompt(
-      requestId = "call_$resolvedCallId",
-      callId = resolvedCallId,
-      peerId = fromPeerId,
-      callerName = resolvedCallerName,
-      groupTitle = resolvedGroupTitle,
-      isVideoCall = isVideoCall,
-      offerSdp = "",
-      conversationId = resolvedConvId,
-      isEncrypted = wasEncrypted,
-    )
+        val postLookupState = _uiState.value
+        if (callId.isNotBlank() &&
+          (postLookupState.incomingCallPrompt?.callId == callId || postLookupState.callState.pendingCallId == callId)
+        ) {
+          return@launch
+        }
 
-    _uiState.update { current ->
-      current.copy(
-        incomingCallPrompt = prompt,
-        callState = current.callState.copy(
-          lifecycleState = CallLifecycleState.RINGING,
-          isInCall = false,
-          pendingCallId = resolvedCallId,
-          requestedVideoCall = isVideoCall,
-          remotePeerId = fromPeerId,
-          remotePeerName = resolvedCallerName,
-          activeCallConversationId = resolvedConvId,
-          isGroupCall = isGroup,
+        if (postLookupState.callState.lifecycleState != CallLifecycleState.IDLE) {
+          sendCallDeclineSignals(callId, resolvedConvId, cleanPeer, reason = "busy")
+          if (resolvedConvId.isNotBlank()) {
+            appendSystemEvent(
+              resolvedConvId,
+              if (isEnglish()) "Missed call while busy from «$resolvedCallerName»" else "مكالمة فائتة أثناء الانشغال من «$resolvedCallerName»",
+            )
+          }
+          return@launch
+        }
+
+        mediaActivationJob?.cancel()
+        mediaActivationJob = null
+        val hasExternalSignaling = meshSignaling.hasAnyConnectedRelay() ||
+          wsTransport.isConnected ||
+          localWsServer.hasConnectedClients() ||
+          (cleanPeer.isNotBlank() && postLookupState.lanDiscoveredPeers.any { it.peerId.equals(cleanPeer, ignoreCase = true) })
+        val dcOpenForCaller = cleanPeer.isNotBlank() && webRtcEngine.isPeerDataChannelOpen(cleanPeer)
+        if (hasExternalSignaling || !dcOpenForCaller) {
+          webRtcEngine.resetForNewCall(
+            peerKey = cleanPeer.takeIf { it.isNotBlank() && it != WebRtcEngine.DEFAULT_PEER_KEY },
+            forIncomingRing = true,
+          )
+        } else {
+          webRtcEngine.resetUnhealthyPeerSessions()
+          webRtcEngine.stopVideo()
+          webRtcEngine.stopAudio(resetRouting = false)
+          webRtcEngine.prepareAudioForRinging()
+        }
+
+        val conv = _uiState.value.conversations.firstOrNull { it.id == resolvedConvId } ?: roomConv
+        val resolvedGroupTitle = groupTitle.ifBlank {
+          if (conv?.type == ConversationType.SWARM_GROUP) conv.title else ""
+        }
+        val resolvedCallId = callId.ifBlank { UUID.randomUUID().toString() }
+        if (rosterParticipants.isNotEmpty()) {
+          pendingCallRosters[resolvedCallId] = rosterParticipants
+        }
+        val isGroup = resolvedGroupTitle.isNotBlank() ||
+          conv?.type == ConversationType.SWARM_GROUP ||
+          rosterParticipants.size > 2
+
+        val prompt = IncomingCallPrompt(
+          requestId = "call_$resolvedCallId",
+          callId = resolvedCallId,
+          peerId = cleanPeer,
+          callerName = resolvedCallerName,
           groupTitle = resolvedGroupTitle,
-        ),
-      )
+          isVideoCall = isVideoCall,
+          offerSdp = "",
+          conversationId = resolvedConvId,
+          isEncrypted = wasEncrypted,
+        )
+
+        _uiState.update { current ->
+          current.copy(
+            incomingCallPrompt = prompt,
+            callState = current.callState.copy(
+              lifecycleState = CallLifecycleState.RINGING,
+              isInCall = false,
+              pendingCallId = resolvedCallId,
+              requestedVideoCall = isVideoCall,
+              remotePeerId = cleanPeer,
+              remotePeerName = resolvedCallerName,
+              activeCallConversationId = resolvedConvId,
+              isGroupCall = isGroup,
+              groupTitle = resolvedGroupTitle,
+            ),
+          )
+        }
+
+        addTelecomIncomingCall(
+          callId = resolvedCallId,
+          peerId = cleanPeer,
+          callerName = resolvedCallerName,
+          conversationId = resolvedConvId,
+          isVideo = isVideoCall,
+        )
+
+        notificationAdapter.startIncomingCallAlert(
+          callerName = resolvedCallerName,
+          groupTitle = resolvedGroupTitle,
+          isVideoCall = isVideoCall,
+          settings = _uiState.value.notificationSettings,
+          conversationId = resolvedConvId,
+          callId = resolvedCallId,
+          launchFullScreenIfBackground = !isAppInForeground,
+          language = _uiState.value.appLanguage,
+          peerId = cleanPeer,
+        )
+        startIncomingRingingTimeout(
+          callId = resolvedCallId,
+          conversationId = resolvedConvId,
+          callerName = resolvedCallerName,
+        )
+      } finally {
+        if (callId.isNotBlank()) {
+          inFlightInviteCallIds.remove(callId)
+        }
+      }
     }
-
-    addTelecomIncomingCall(
-      callId = resolvedCallId,
-      peerId = fromPeerId,
-      callerName = resolvedCallerName,
-      conversationId = resolvedConvId,
-      isVideo = isVideoCall,
-    )
-
-    notificationAdapter.startIncomingCallAlert(
-      callerName = resolvedCallerName,
-      groupTitle = resolvedGroupTitle,
-      isVideoCall = isVideoCall,
-      settings = state.notificationSettings,
-      conversationId = resolvedConvId,
-      callId = resolvedCallId,
-      launchFullScreenIfBackground = !isAppInForeground,
-      language = state.appLanguage,
-    )
-    startIncomingRingingTimeout(
-      callId = resolvedCallId,
-      conversationId = resolvedConvId,
-      callerName = resolvedCallerName,
-    )
   }
 
   private fun handleRemoteCallRoster(
@@ -6990,12 +7622,14 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       webRtcEngine.forceReleaseAudio()
       webRtcEngine.forceDestroyAudioSession()
       webRtcEngine.enforceSpeakerMode(force = true)
+      evaluateBackgroundPowerState()
     }
     engineScope.launch {
       delay(1_000L)
       if (!isCallInProgress() && !webRtcEngine.isCallActive) {
         webRtcEngine.enforceSpeakerMode()
       }
+      evaluateBackgroundPowerState()
     }
   }
 
@@ -7807,20 +8441,26 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       if (identity != null) {
         val enabledRelayUrls = state.signaling.relayNodes.filter { it.isEnabled }.map { it.url }
         meshSignaling.start(identity, state.displayName, enabledRelayUrls)
-        lanDiscovery.start(
-          myPeerId = identity.peerId,
-          displayName = state.displayName,
-          publicKeyBase64 = identity.publicKeyBase64,
-          wsPort = state.signaling.localServerPort,
-        )
+        if (isAppInForeground || hasActiveBackgroundWork()) {
+          lanDiscovery.setBackgroundIdle(false)
+          lanDiscovery.start(
+            myPeerId = identity.peerId,
+            displayName = state.displayName,
+            publicKeyBase64 = identity.publicKeyBase64,
+            wsPort = state.signaling.localServerPort,
+          )
+        } else {
+          lanDiscovery.setBackgroundIdle(true)
+        }
       }
       if (!localWsServer.isRunning) {
         startLocalLanServerInternal(quiet = true)
       }
       NativeBackgroundBridge.startKeepAlive(appContext, state.displayName)
+      evaluateBackgroundPowerState()
       val bootstrapUrl = state.signaling.customBootstrapUrl.trim()
       val targetEndpoint = bootstrapUrl.ifBlank { wsTransport.currentEndpoint().orEmpty() }
-      if (targetEndpoint.isNotBlank() && !wsTransport.isConnected) {
+      if (targetEndpoint.isNotBlank() && !wsTransport.isConnected && !wsTransport.isReconnecting) {
         wsTransport.connect(targetEndpoint)
       }
       if (!quiet) {
@@ -8186,10 +8826,21 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
 
   fun setShowSettingsModal(show: Boolean, tab: SettingsTab = _uiState.value.activeSettingsTab) {
     _uiState.update { it.copy(showSettingsModal = show, activeSettingsTab = tab) }
+    if (show) {
+      refreshNotificationPermission()
+      if (tab == SettingsTab.MEDIA) {
+        refreshMediaDevices()
+      }
+    }
   }
 
   fun setActiveSettingsTab(tab: SettingsTab) {
     _uiState.update { it.copy(activeSettingsTab = tab) }
+    when (tab) {
+      SettingsTab.NOTIFICATIONS -> refreshNotificationPermission()
+      SettingsTab.MEDIA -> refreshMediaDevices()
+      else -> Unit
+    }
   }
 
   fun setShowQrModal(show: Boolean) {
@@ -8565,12 +9216,17 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     val existingRecords = pendingMessageRepo.getAllRecords().associateBy { it.messageId }
     val legacyPendingEntities = mutableListOf<PendingMessageEntity>()
     val sentIdsInDb = mutableSetOf<String>()
-    val failedIdsInDb = mutableSetOf<String>()
+    val failedReasonByIdInDb = mutableMapOf<String, String?>()
 
+    pendingOutgoingQueue.clear()
     existingRecords.values.forEach { record ->
       when (record.status) {
         PendingMessageEntity.STATUS_SENT -> sentIdsInDb.add(record.messageId)
-        PendingMessageEntity.STATUS_FAILED -> failedIdsInDb.add(record.messageId)
+        PendingMessageEntity.STATUS_FAILED -> failedReasonByIdInDb[record.messageId] = record.failureReason
+        PendingMessageEntity.STATUS_PENDING,
+        PendingMessageEntity.STATUS_SENDING -> {
+          pendingOutgoingQueue[record.messageId] = record
+        }
       }
     }
 
@@ -8585,7 +9241,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       .forEach { msg ->
         if (msg.id !in existingRecords) {
           val att = msg.attachment
-          legacyPendingEntities += PendingMessageEntity(
+          val entity = PendingMessageEntity(
             messageId = msg.id,
             conversationId = msg.conversationId,
             senderId = msg.senderId,
@@ -8607,7 +9263,10 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             isViewOnce = att?.isViewOnce ?: false,
             status = PendingMessageEntity.STATUS_PENDING,
             retryCount = 0,
+            failureReason = null,
           )
+          legacyPendingEntities += entity
+          pendingOutgoingQueue[entity.messageId] = entity
         }
       }
 
@@ -8615,7 +9274,8 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
       pendingMessageRepo.enqueuePendingBatch(legacyPendingEntities)
     }
 
-    if (sentIdsInDb.isNotEmpty() || failedIdsInDb.isNotEmpty()) {
+    if (sentIdsInDb.isNotEmpty() || failedReasonByIdInDb.isNotEmpty()) {
+      val fallbackReason = stringsFor(_uiState.value.appLanguage).extra.fileSendFailedRetryHint
       _uiState.update { state ->
         var changed = false
         val reconciled = state.messagesByConversation.mapValues { (_, list) ->
@@ -8625,11 +9285,14 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             when {
               msg.id in sentIdsInDb && isPendingOrSending -> {
                 changed = true
-                msg.copy(deliveryState = MessageDeliveryState.SENT)
+                msg.copy(deliveryState = MessageDeliveryState.SENT, failureReason = null)
               }
-              msg.id in failedIdsInDb && isPendingOrSending -> {
+              msg.id in failedReasonByIdInDb && isPendingOrSending -> {
                 changed = true
-                msg.copy(deliveryState = MessageDeliveryState.FAILED)
+                msg.copy(
+                  deliveryState = MessageDeliveryState.FAILED,
+                  failureReason = failedReasonByIdInDb[msg.id] ?: fallbackReason,
+                )
               }
               else -> msg
             }
@@ -8668,6 +9331,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
 
       override fun onLost(network: Network) {
         refreshLanIp()
+        reconcileAllPeerPresences()
       }
 
       override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
@@ -8685,6 +9349,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
 
       override fun onLost(network: Network) {
         refreshLanIp()
+        reconcileAllPeerPresences()
       }
     }
     runCatching {
@@ -8783,6 +9448,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             replyToPreview = item.replyToPreview,
           )
           if (sentDc || sentSig) {
+            pendingOutgoingQueue.remove(item.messageId)
             pendingMessageRepo.updateStatus(item.messageId, PendingMessageEntity.STATUS_SENT)
             deliveredIds += item.messageId
           }
@@ -8795,7 +9461,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
                 if (msg.id in deliveredIds &&
                   (msg.deliveryState == MessageDeliveryState.PENDING || msg.deliveryState == MessageDeliveryState.SENDING)
                 ) {
-                  msg.copy(deliveryState = MessageDeliveryState.SENT)
+                  msg.copy(deliveryState = MessageDeliveryState.SENT, failureReason = null)
                 } else msg
               }
             }
@@ -8826,14 +9492,17 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         if (items.isEmpty()) return@launch
         val deliveredIds = mutableSetOf<String>()
         val failedIds = mutableSetOf<String>()
+        val errHint = stringsFor(_uiState.value.appLanguage).extra.fileSendFailedRetryHint
 
         for (item in items) {
           if (activeFileTransferJobs.containsKey(item.messageId)) continue
           if (item.retryCount > MAX_FILE_FLUSH_RETRIES) {
-            pendingMessageRepo.updateStatusAndRetry(
+            pendingOutgoingQueue.remove(item.messageId)
+            pendingMessageRepo.updateStatusAndFailure(
               messageId = item.messageId,
               status = PendingMessageEntity.STATUS_FAILED,
               retryCount = item.retryCount,
+              failureReason = errHint,
             )
             pendingAttachmentBytesCache.remove(item.messageId)
             failedIds += item.messageId
@@ -8846,9 +9515,9 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
             continue
           }
 
-          val dispatched = if (isChannelOpen) {
+          val outcome = if (isChannelOpen) {
             pendingMessageRepo.updateStatus(item.messageId, PendingMessageEntity.STATUS_SENDING)
-            dispatchSingleFileOverOpenChannel(
+            dispatchSingleFileWithOutcome(
               messageId = item.messageId,
               conversationId = item.conversationId,
               senderId = item.senderId,
@@ -8865,29 +9534,61 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
               isViewOnce = item.isViewOnce,
             )
           } else {
-            false
+            FileTransferOutcome.CHANNEL_NOT_OPEN
           }
 
-          if (dispatched) {
-            pendingMessageRepo.updateStatus(item.messageId, PendingMessageEntity.STATUS_SENT)
-            pendingAttachmentBytesCache.remove(item.messageId)
-            deliveredIds += item.messageId
-          } else {
-            val nextRetry = item.retryCount + 1
-            if (nextRetry > MAX_FILE_FLUSH_RETRIES) {
-              pendingMessageRepo.updateStatusAndRetry(
-                messageId = item.messageId,
-                status = PendingMessageEntity.STATUS_FAILED,
-                retryCount = nextRetry,
-              )
+          when (outcome) {
+            FileTransferOutcome.SENT -> {
+              pendingOutgoingQueue.remove(item.messageId)
+              pendingMessageRepo.updateStatus(item.messageId, PendingMessageEntity.STATUS_SENT)
               pendingAttachmentBytesCache.remove(item.messageId)
-              failedIds += item.messageId
-            } else {
-              pendingMessageRepo.updateStatusAndRetry(
-                messageId = item.messageId,
-                status = PendingMessageEntity.STATUS_PENDING,
-                retryCount = nextRetry,
-              )
+              deliveredIds += item.messageId
+            }
+            FileTransferOutcome.CHANNEL_NOT_OPEN -> {
+              if (!countClosedChannelAsFailure) {
+                val restored = item.copy(status = PendingMessageEntity.STATUS_PENDING, failureReason = null)
+                pendingOutgoingQueue[item.messageId] = restored
+                pendingMessageRepo.updateStatus(item.messageId, PendingMessageEntity.STATUS_PENDING)
+              } else {
+                val nextRetry = item.retryCount + 1
+                if (nextRetry > MAX_FILE_FLUSH_RETRIES) {
+                  pendingOutgoingQueue.remove(item.messageId)
+                  pendingMessageRepo.updateStatusAndFailure(
+                    messageId = item.messageId,
+                    status = PendingMessageEntity.STATUS_FAILED,
+                    retryCount = nextRetry,
+                    failureReason = errHint,
+                  )
+                  pendingAttachmentBytesCache.remove(item.messageId)
+                  failedIds += item.messageId
+                } else {
+                  val restored = item.copy(status = PendingMessageEntity.STATUS_PENDING, retryCount = nextRetry)
+                  pendingOutgoingQueue[item.messageId] = restored
+                  pendingMessageRepo.updateStatusAndRetry(item.messageId, PendingMessageEntity.STATUS_PENDING, nextRetry)
+                }
+              }
+            }
+            FileTransferOutcome.FAILED_INTERNAL_OR_SIZE -> {
+              val nextRetry = item.retryCount + 1
+              if (nextRetry > MAX_FILE_FLUSH_RETRIES) {
+                pendingOutgoingQueue.remove(item.messageId)
+                pendingMessageRepo.updateStatusAndFailure(
+                  messageId = item.messageId,
+                  status = PendingMessageEntity.STATUS_FAILED,
+                  retryCount = nextRetry,
+                  failureReason = errHint,
+                )
+                pendingAttachmentBytesCache.remove(item.messageId)
+                failedIds += item.messageId
+              } else {
+                val restored = item.copy(status = PendingMessageEntity.STATUS_PENDING, retryCount = nextRetry)
+                pendingOutgoingQueue[item.messageId] = restored
+                pendingMessageRepo.updateStatusAndRetry(
+                  messageId = item.messageId,
+                  status = PendingMessageEntity.STATUS_PENDING,
+                  retryCount = nextRetry,
+                )
+              }
             }
           }
         }
@@ -8899,13 +9600,18 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
                 val isPendingOrSending = msg.deliveryState == MessageDeliveryState.PENDING ||
                   msg.deliveryState == MessageDeliveryState.SENDING
                 when {
-                  msg.id in deliveredIds && isPendingOrSending -> msg.copy(deliveryState = MessageDeliveryState.SENT)
-                  msg.id in failedIds && isPendingOrSending -> msg.copy(deliveryState = MessageDeliveryState.FAILED)
+                  msg.id in deliveredIds && isPendingOrSending ->
+                    msg.copy(deliveryState = MessageDeliveryState.SENT, failureReason = null)
+                  msg.id in failedIds && isPendingOrSending ->
+                    msg.copy(deliveryState = MessageDeliveryState.FAILED, failureReason = errHint)
                   else -> msg
                 }
               }
             }
             state.copy(messagesByConversation = updatedMap)
+          }
+          if (failedIds.isNotEmpty()) {
+            setStatusBanner(errHint)
           }
           persistWorkspaceAsync()
         }
@@ -8915,6 +9621,7 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
         if (pendingFileFlushRequested.getAndSet(false) && hasRemainingPending && _uiState.value.isUnlocked) {
           flushPendingFileMessages(countClosedChannelAsFailure = false)
         }
+        evaluateBackgroundPowerState()
       }
     }
   }
@@ -8996,12 +9703,21 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     if (_uiState.value.voiceRecording.isRecording) {
       cancelVoiceRecording()
     }
+    if (!uiStateSnapshotIsBusy()) {
+      disappearingCleanupJob?.cancel()
+      disappearingCleanupJob = null
+      presenceWatchdogJob?.cancel()
+      presenceWatchdogJob = null
+    }
     if (!_uiState.value.callState.isInCall) {
       webRtcEngine.stopAudioWatchdog()
       webRtcEngine.forceReleaseAudio()
       notificationAdapter.stopIncomingCallAlert()
     }
   }
+
+  private fun uiStateSnapshotIsBusy(): Boolean =
+    _uiState.value.callState.isInCall || isCallInProgress() || hasActiveFileTransfer()
 
   // ===================== Telecom ConnectionService Integration =====================
 
@@ -9271,6 +9987,8 @@ class KaibaCellEngine private constructor(private val appContext: Context) {
     localTypingIdleJob?.cancel()
     disappearingCleanupJob?.cancel()
     disappearingCleanupJob = null
+    presenceWatchdogJob?.cancel()
+    presenceWatchdogJob = null
     audioWatchdogJob?.cancel()
     audioWatchdogJob = null
     remoteTypingExpiryJobs.values.forEach { it.cancel() }

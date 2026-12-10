@@ -4,6 +4,10 @@ import com.example.data.local.PendingMessageDao
 import com.example.data.local.PendingMessageEntity
 import com.example.data.local.PendingMessageRepository
 import com.example.model.MessageDeliveryState
+import com.example.model.PresenceStatus
+import com.example.service.PresenceLivenessPolicy
+import com.example.webrtc.DataChannelHeartbeatPolicy
+import com.example.webrtc.FileTransferProgressThrottle
 import com.example.webrtc.awaitDataChannelBufferBelowThreshold
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,13 +78,24 @@ class StoreAndForwardUnitTest {
 
     override suspend fun updateStatus(messageId: String, status: String) {
       val current = store[messageId] ?: return
-      store[messageId] = current.copy(status = status)
+      store[messageId] = current.copy(status = status, failureReason = null)
       publish()
     }
 
     override suspend fun updateStatusAndRetry(messageId: String, status: String, retryCount: Int) {
       val current = store[messageId] ?: return
       store[messageId] = current.copy(status = status, retryCount = retryCount)
+      publish()
+    }
+
+    override suspend fun updateStatusAndFailure(
+      messageId: String,
+      status: String,
+      retryCount: Int,
+      failureReason: String?,
+    ) {
+      val current = store[messageId] ?: return
+      store[messageId] = current.copy(status = status, retryCount = retryCount, failureReason = failureReason)
       publish()
     }
 
@@ -96,9 +111,13 @@ class StoreAndForwardUnitTest {
 
     override suspend fun markSentBatch(messageIds: List<String>) {
       messageIds.forEach { id ->
-        store[id]?.let { store[id] = it.copy(status = PendingMessageEntity.STATUS_SENT) }
+        store[id]?.let { store[id] = it.copy(status = PendingMessageEntity.STATUS_SENT, failureReason = null) }
       }
       publish()
+    }
+
+    override suspend fun deleteByMessageId(messageId: String) {
+      if (store.remove(messageId) != null) publish()
     }
 
     override suspend fun deleteByConversation(conversationId: String) {
@@ -236,5 +255,140 @@ class StoreAndForwardUnitTest {
     )
     assertFalse(ready)
     assertEquals(2, pollCount)
+  }
+
+  @Test
+  fun dataChannelHeartbeatDetectsTimeoutAfter22Seconds() {
+    val now = 100_000L
+    assertFalse(DataChannelHeartbeatPolicy.isTimedOut(now, now - 10_000L))
+    assertFalse(DataChannelHeartbeatPolicy.isTimedOut(now, now - 22_000L))
+    assertTrue(DataChannelHeartbeatPolicy.isTimedOut(now, now - 22_001L))
+    assertFalse(DataChannelHeartbeatPolicy.isTimedOut(now, 0L))
+  }
+
+  @Test
+  fun presenceLivenessPolicyDemotesStalePeerToOfflineWithoutSignalingOrDc() {
+    val now = 200_000L
+
+    // 1. Open DataChannel or LAN always shows ONLINE
+    assertEquals(
+      PresenceStatus.ONLINE,
+      PresenceLivenessPolicy.evaluateEffectivePresence(
+        currentPresence = PresenceStatus.OFFLINE,
+        isDataChannelOpen = true,
+        isOnLan = false,
+        hasActiveSignalingTransport = false,
+        lastActivityAtMs = 0L,
+        nowMs = now,
+      )
+    )
+    assertEquals(
+      PresenceStatus.ONLINE,
+      PresenceLivenessPolicy.evaluateEffectivePresence(
+        currentPresence = PresenceStatus.OFFLINE,
+        isDataChannelOpen = false,
+        isOnLan = true,
+        hasActiveSignalingTransport = false,
+        lastActivityAtMs = 0L,
+        nowMs = now,
+      )
+    )
+
+    // 2. Disconnected signaling immediately marks stale ONLINE peer as OFFLINE
+    assertEquals(
+      PresenceStatus.OFFLINE,
+      PresenceLivenessPolicy.evaluateEffectivePresence(
+        currentPresence = PresenceStatus.ONLINE,
+        isDataChannelOpen = false,
+        isOnLan = false,
+        hasActiveSignalingTransport = false,
+        lastActivityAtMs = now - 1_000L,
+        nowMs = now,
+      )
+    )
+
+    // 3. Connected signaling but stale activity (>22s) without DataChannel demotes to OFFLINE
+    assertEquals(
+      PresenceStatus.OFFLINE,
+      PresenceLivenessPolicy.evaluateEffectivePresence(
+        currentPresence = PresenceStatus.ONLINE,
+        isDataChannelOpen = false,
+        isOnLan = false,
+        hasActiveSignalingTransport = true,
+        lastActivityAtMs = now - 25_000L,
+        nowMs = now,
+      )
+    )
+
+    // 4. Connected signaling with recent activity keeps ONLINE/BUSY status
+    assertEquals(
+      PresenceStatus.BUSY,
+      PresenceLivenessPolicy.evaluateEffectivePresence(
+        currentPresence = PresenceStatus.BUSY,
+        isDataChannelOpen = false,
+        isOnLan = false,
+        hasActiveSignalingTransport = true,
+        lastActivityAtMs = now - 12_000L,
+        nowMs = now,
+      )
+    )
+  }
+
+  @Test
+  fun offlineVoiceAndMediaStayPendingAndClearFailureReasonOnRetrySuccess() = runBlocking {
+    val dao = FakePendingMessageDao()
+    val repo = PendingMessageRepository(dao)
+
+    val voiceEntity = PendingMessageEntity(
+      messageId = "voice-offline-1",
+      conversationId = "dm_peer1",
+      senderId = "me",
+      senderName = "Me",
+      subscriberId = "SUB-1",
+      text = "[voice_note.m4a]",
+      timestampMillis = 5_000L,
+      isAttachment = true,
+      fileId = "att-v1",
+      fileName = "voice_note.m4a",
+      mimeType = "audio/mp4",
+      sizeBytes = 12_345L,
+      localPathOrUri = "/tmp/voice_note.m4a",
+      isVoiceNote = true,
+      durationSeconds = 7L,
+      status = PendingMessageEntity.STATUS_PENDING,
+    )
+    repo.enqueuePending(voiceEntity)
+
+    assertEquals(listOf("voice-offline-1"), repo.getPendingFileMessages().map { it.messageId })
+
+    val arabicError = "تعذر إرسال الملف حالياً. سيتم إعادة المحاولة عند تحسن الاتصال."
+    repo.updateStatusAndFailure("voice-offline-1", PendingMessageEntity.STATUS_FAILED, 1, arabicError)
+    val failed = repo.getAllRecords().single()
+    assertEquals(PendingMessageEntity.STATUS_FAILED, failed.status)
+    assertEquals(arabicError, failed.failureReason)
+    assertTrue(repo.getPendingFileMessages().isEmpty())
+
+    // Retry queues back to PENDING with cleared error, then SENT clears error on flush
+    repo.updateStatusAndFailure("voice-offline-1", PendingMessageEntity.STATUS_PENDING, 0, null)
+    assertEquals(1, repo.getPendingFileMessages().size)
+    repo.markMessagesSent(listOf("voice-offline-1"))
+    val flushed = repo.getAllRecords().single()
+    assertEquals(PendingMessageEntity.STATUS_SENT, flushed.status)
+    assertEquals(null, flushed.failureReason)
+  }
+
+  @Test
+  fun fileTransferProgressThrottleLimitsUpdatesToTenHzAndAlwaysEmitsCompletion() {
+    val t0 = 10_000L
+    // Too soon (20ms) and tiny delta (0.5%) -> suppressed
+    assertFalse(FileTransferProgressThrottle.shouldEmit(0.005f, 0f, t0 + 20L, t0))
+    // Enough time (100ms) but tiny delta (1%) -> suppressed
+    assertFalse(FileTransferProgressThrottle.shouldEmit(0.01f, 0f, t0 + 100L, t0))
+    // Significant delta (5%) but too soon (40ms) -> suppressed
+    assertFalse(FileTransferProgressThrottle.shouldEmit(0.05f, 0f, t0 + 40L, t0))
+    // Both >=100ms and >=2% delta -> emitted
+    assertTrue(FileTransferProgressThrottle.shouldEmit(0.05f, 0f, t0 + 100L, t0))
+    // Final 100% completion always emits even if immediate
+    assertTrue(FileTransferProgressThrottle.shouldEmit(1f, 0.99f, t0 + 105L, t0 + 100L))
   }
 }

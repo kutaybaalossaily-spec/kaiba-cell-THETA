@@ -4,8 +4,10 @@ import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -32,12 +34,23 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.model.NotificationSettingsState
 import com.example.ui.theme.LocalStrings
 import com.example.ui.theme.MirsalTheme
@@ -57,6 +70,30 @@ fun NotificationsSettingsSection(
 ) {
   val colors = MirsalTheme.colors
   val strings = LocalStrings.current
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  var osNotificationsEnabled by remember(context, settings.hasNotificationPermission) {
+    mutableStateOf(
+      runCatching {
+        NotificationManagerCompat.from(context).areNotificationsEnabled()
+      }.getOrDefault(settings.hasNotificationPermission)
+    )
+  }
+
+  DisposableEffect(lifecycleOwner, context) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        osNotificationsEnabled = runCatching {
+          NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }.getOrDefault(settings.hasNotificationPermission)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
 
   Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
     Surface(
@@ -64,7 +101,7 @@ fun NotificationsSettingsSection(
       color = colors.card,
       border = BorderStroke(
         width = 1.dp,
-        color = if (settings.hasNotificationPermission) colors.statusConnected.copy(alpha = 0.45f) else colors.statusWarning.copy(alpha = 0.6f),
+        color = if (osNotificationsEnabled) colors.statusConnected.copy(alpha = 0.45f) else colors.statusWarning.copy(alpha = 0.6f),
       ),
     ) {
       Column(
@@ -76,20 +113,20 @@ fun NotificationsSettingsSection(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           Icon(
-            imageVector = if (settings.hasNotificationPermission) Icons.Rounded.CheckCircle else Icons.Rounded.NotificationsOff,
+            imageVector = if (osNotificationsEnabled) Icons.Rounded.CheckCircle else Icons.Rounded.NotificationsOff,
             contentDescription = null,
-            tint = if (settings.hasNotificationPermission) colors.statusConnected else colors.statusWarning,
+            tint = if (osNotificationsEnabled) colors.statusConnected else colors.statusWarning,
             modifier = Modifier.size(20.dp),
           )
           Text(
-            text = if (settings.hasNotificationPermission) strings.notifPermGranted else strings.notifPermDenied,
+            text = if (osNotificationsEnabled) strings.notifPermGranted else strings.notifPermDenied,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.Bold,
-            color = if (settings.hasNotificationPermission) colors.statusConnected else colors.statusWarning,
+            color = if (osNotificationsEnabled) colors.statusConnected else colors.statusWarning,
           )
         }
         Text(
-          text = if (settings.hasNotificationPermission) strings.notifPermGrantedDesc else strings.notifPermDeniedDesc,
+          text = if (osNotificationsEnabled) strings.notifPermGrantedDesc else strings.notifPermDeniedDesc,
           style = MaterialTheme.typography.bodySmall,
           color = colors.textSecondary,
         )
@@ -97,30 +134,32 @@ fun NotificationsSettingsSection(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          if (!settings.hasNotificationPermission) {
+          if (!osNotificationsEnabled) {
             Button(
               onClick = onRequestNotificationPermission,
               colors = ButtonDefaults.buttonColors(containerColor = colors.accentTeal, contentColor = colors.onAccent),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
               modifier = Modifier
                 .weight(1f)
-                .height(48.dp)
+                .defaultMinSize(minHeight = 48.dp)
                 .testTag("request_notification_permission_button"),
             ) {
               Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text(strings.requestPermBtn, fontWeight = FontWeight.Bold)
+              Text(strings.requestPermBtn, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
             }
           }
           OutlinedButton(
             onClick = onOpenSystemNotificationSettings,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             modifier = Modifier
               .weight(1f)
-              .height(48.dp)
+              .defaultMinSize(minHeight = 48.dp)
               .testTag("open_system_notification_settings_button"),
           ) {
             Icon(Icons.Rounded.Settings, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text(strings.systemSettingsBtn)
+            Text(strings.systemSettingsBtn, textAlign = TextAlign.Center)
           }
         }
         Button(
@@ -232,21 +271,23 @@ fun NotificationsSettingsSection(
               containerColor = if (settings.hasOverlayPermission) colors.cardElevated else colors.accentTeal,
               contentColor = if (settings.hasOverlayPermission) colors.textPrimary else colors.onAccent,
             ),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
             modifier = Modifier
               .weight(1f)
-              .height(48.dp)
+              .defaultMinSize(minHeight = 48.dp)
               .testTag("grant_overlay_permission_button"),
           ) {
             Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text(strings.extra.grantOverlayBtn, fontWeight = FontWeight.Bold)
+            Text(strings.extra.grantOverlayBtn, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
           }
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !settings.hasFullScreenIntentPermission) {
             OutlinedButton(
               onClick = onOpenFullScreenIntentSettings,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
               modifier = Modifier
                 .weight(1f)
-                .height(48.dp)
+                .defaultMinSize(minHeight = 48.dp)
                 .testTag("grant_fullscreen_call_button"),
             ) {
               androidx.compose.runtime.CompositionLocalProvider(
@@ -255,7 +296,7 @@ fun NotificationsSettingsSection(
                 Icon(Icons.Rounded.Call, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(16.dp))
               }
               Spacer(modifier = Modifier.width(6.dp))
-              Text(strings.extra.fullScreenCallPermBtn)
+              Text(strings.extra.fullScreenCallPermBtn, textAlign = TextAlign.Center)
             }
           }
         }

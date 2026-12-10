@@ -21,14 +21,24 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.local.ConversationRepository
+import com.example.data.local.KaibaRoomDatabase
 import com.example.model.AppLanguage
+import com.example.model.ConversationType
 import com.example.model.NotificationSettingsState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 class DeviceNotificationAdapter(private val context: Context) {
 
@@ -54,7 +64,10 @@ class DeviceNotificationAdapter(private val context: Context) {
     private const val MESSAGE_NOTIFICATION_BASE_ID = 5000
     private val CALL_VIBRATION_PATTERN = longArrayOf(0L, 700L, 900L)
     private val MESSAGE_VIBRATION_PATTERN = longArrayOf(0L, 180L, 90L, 180L)
+    private val activeAlertGeneration = AtomicLong(0L)
   }
+
+  private val adapterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val notificationManager: NotificationManager? =
     context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -166,18 +179,9 @@ class DeviceNotificationAdapter(private val context: Context) {
   }
 
   fun hasNotificationPermission(): Boolean {
-    val postGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.POST_NOTIFICATIONS,
-      ) == PackageManager.PERMISSION_GRANTED
-    } else {
-      true
-    }
-    val enabledInOs = runCatching {
+    return runCatching {
       NotificationManagerCompat.from(context).areNotificationsEnabled()
-    }.getOrDefault(true)
-    return postGranted && enabledInOs
+    }.getOrDefault(false)
   }
 
   fun openSystemNotificationSettings() {
@@ -386,6 +390,34 @@ class DeviceNotificationAdapter(private val context: Context) {
     return true
   }
 
+  @VisibleForTesting
+  internal suspend fun resolveCallerNameForNotification(
+    peerId: String,
+    conversationId: String,
+    callerName: String,
+  ): String = withContext(Dispatchers.IO) {
+    val cleanPeerId = peerId.trim()
+    val cleanConvId = conversationId.trim()
+    val roomTitle = runCatching {
+      val repo = ConversationRepository(KaibaRoomDatabase.getInstance(context).conversationDao())
+      val conv = when {
+        cleanPeerId.isNotBlank() && !cleanPeerId.equals("default_peer", ignoreCase = true) ->
+          repo.findDirectConversationByPeerId(cleanPeerId)
+            ?: cleanConvId.takeIf { it.isNotBlank() }?.let { repo.findById(it) }
+        cleanConvId.isNotBlank() -> repo.findById(cleanConvId)
+        else -> null
+      }
+      conv?.takeIf { it.type == ConversationType.DIRECT }?.title
+    }.getOrNull()
+
+    CallerDisplayNameResolver.selectBestCallerName(
+      roomSavedTitle = roomTitle,
+      contactSavedName = null,
+      signalingCallerName = callerName,
+      peerId = cleanPeerId,
+    )
+  }
+
   fun startIncomingCallAlert(
     callerName: String,
     groupTitle: String,
@@ -395,15 +427,18 @@ class DeviceNotificationAdapter(private val context: Context) {
     callId: String = "",
     launchFullScreenIfBackground: Boolean = false,
     language: AppLanguage = AppLanguage.ARABIC,
+    peerId: String = "",
   ) {
     stopIncomingCallAlert()
     if (!settings.callAlertsEnabled) return
+    val currentGeneration = activeAlertGeneration.incrementAndGet()
     ensureChannelsCreated(language)
 
     val ringerMode = currentRingerMode()
     val hasNotifPerm = hasNotificationPermission()
     var ringtonePlaying = false
 
+    // Start ringtone, vibration, and brief wakelock immediately without waiting for Room I/O.
     if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
       ringtonePlaying = playDefaultSystemRingtone()
     }
@@ -458,87 +493,102 @@ class DeviceNotificationAdapter(private val context: Context) {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    val isEn = language == AppLanguage.ENGLISH
-    val fallbackTitle = if (isEn) "Incoming Call" else "مكالمة واردة"
-    val displayTitle = (if (groupTitle.isNotBlank()) "$groupTitle • $callerName" else callerName)
-      .ifBlank { fallbackTitle }
+    adapterScope.launch {
+      val resolvedCallerName = resolveCallerNameForNotification(
+        peerId = peerId,
+        conversationId = conversationId,
+        callerName = callerName,
+      )
+      if (currentGeneration != activeAlertGeneration.get()) return@launch
 
-    if (hasNotifPerm) {
-      val callLabel = when {
-        isVideoCall && isEn -> "Incoming video call — Tap to answer"
-        !isVideoCall && isEn -> "Incoming voice call — Tap to answer"
-        isVideoCall -> "مكالمة فيديو واردة — اضغط للرد"
-        else -> "مكالمة صوتية واردة — اضغط للرد"
-      }
-      val callerPerson = Person.Builder()
-        .setName(displayTitle)
-        .setImportant(true)
-        .build()
+      val isEn = language == AppLanguage.ENGLISH
+      val fallbackTitle = if (isEn) "Incoming Call" else "مكالمة واردة"
+      val displayTitle = (if (groupTitle.isNotBlank()) "$groupTitle • $resolvedCallerName" else resolvedCallerName)
+        .ifBlank { fallbackTitle }
 
-      val builder = NotificationCompat.Builder(context, CHANNEL_INCOMING_CALLS)
-        .setSmallIcon(R.drawable.kaiba_cell_icon)
-        .setContentTitle(displayTitle)
-        .setContentText(callLabel)
-        .setPriority(NotificationCompat.PRIORITY_MAX)
-        .setCategory(NotificationCompat.CATEGORY_CALL)
-        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-        .setOngoing(true)
-        .setAutoCancel(false)
-        .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-        .setContentIntent(fullScreenPendingIntent)
-        .setFullScreenIntent(fullScreenPendingIntent, true)
-        .setStyle(
-          NotificationCompat.CallStyle.forIncomingCall(
-            callerPerson,
-            declinePendingIntent,
-            answerPendingIntent,
-          ).setIsVideo(isVideoCall)
-        )
-
-      if (ringtonePlaying || ringerMode != AudioManager.RINGER_MODE_NORMAL) {
-        builder.setSilent(true)
-      }
-      if (!settings.vibrationEnabled || ringerMode == AudioManager.RINGER_MODE_SILENT) {
-        builder.setVibrate(longArrayOf(0L))
-      }
-
-      val notification = builder.build().apply {
-        if (!ringtonePlaying && ringerMode == AudioManager.RINGER_MODE_NORMAL) {
-          flags = flags or android.app.Notification.FLAG_INSISTENT
+      if (hasNotifPerm) {
+        val callLabel = when {
+          isVideoCall && isEn -> "Incoming video call — Tap to answer"
+          !isVideoCall && isEn -> "Incoming voice call — Tap to answer"
+          isVideoCall -> "مكالمة فيديو واردة — اضغط للرد"
+          else -> "مكالمة صوتية واردة — اضغط للرد"
         }
-      }
+        val callerPerson = Person.Builder()
+          .setName(displayTitle)
+          .setImportant(true)
+          .build()
 
-      runCatching {
-        NotificationManagerCompat.from(context).notify(CALL_NOTIFICATION_ID, notification)
-      }
-    }
+        val builder = NotificationCompat.Builder(context, CHANNEL_INCOMING_CALLS)
+          .setSmallIcon(R.drawable.kaiba_cell_icon)
+          .setContentTitle(displayTitle)
+          .setContentText(callLabel)
+          .setPriority(NotificationCompat.PRIORITY_MAX)
+          .setCategory(NotificationCompat.CATEGORY_CALL)
+          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+          .setOngoing(true)
+          .setAutoCancel(false)
+          .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+          .setContentIntent(fullScreenPendingIntent)
+          .setFullScreenIntent(fullScreenPendingIntent, true)
+          .setStyle(
+            NotificationCompat.CallStyle.forIncomingCall(
+              callerPerson,
+              declinePendingIntent,
+              answerPendingIntent,
+            ).setIsVideo(isVideoCall)
+          )
 
-    if (launchFullScreenIfBackground) {
-      val keyguardLocked = runCatching {
-        (context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
-      }.getOrDefault(false)
-      val screenOff = runCatching { powerManager?.isInteractive == false }.getOrDefault(false)
-      val canDrawOverlay = hasOverlayPermission()
+        if (ringtonePlaying || ringerMode != AudioManager.RINGER_MODE_NORMAL) {
+          builder.setSilent(true)
+        }
+        if (!settings.vibrationEnabled || ringerMode == AudioManager.RINGER_MODE_SILENT) {
+          builder.setVibrate(longArrayOf(0L))
+        }
 
-      if (keyguardLocked || screenOff || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        val notification = builder.build().apply {
+          if (!ringtonePlaying && ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+            flags = flags or android.app.Notification.FLAG_INSISTENT
+          }
+        }
+
+        if (currentGeneration != activeAlertGeneration.get()) return@launch
         runCatching {
-          context.startActivity(fullScreenIntent)
+          NotificationManagerCompat.from(context).notify(CALL_NOTIFICATION_ID, notification)
         }
-      } else if (canDrawOverlay) {
-        IncomingCallFloatingOverlay.show(
-          context = context,
-          callerName = callerName,
-          groupTitle = groupTitle,
-          isVideoCall = isVideoCall,
-          language = language,
-          fullScreenIntent = fullScreenIntent,
-          acceptIntent = acceptIntent,
-        )
+      }
+
+      if (launchFullScreenIfBackground && currentGeneration == activeAlertGeneration.get()) {
+        val keyguardLocked = runCatching {
+          (context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
+        }.getOrDefault(false)
+        val screenOff = runCatching { powerManager?.isInteractive == false }.getOrDefault(false)
+        val canDrawOverlay = hasOverlayPermission()
+
+        if (keyguardLocked || screenOff || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+          runCatching {
+            context.startActivity(fullScreenIntent)
+          }
+        } else if (canDrawOverlay) {
+          IncomingCallFloatingOverlay.show(
+            context = context,
+            callerName = resolvedCallerName,
+            groupTitle = groupTitle,
+            isVideoCall = isVideoCall,
+            language = language,
+            fullScreenIntent = fullScreenIntent,
+            acceptIntent = acceptIntent,
+          )
+        }
       }
     }
   }
 
+  @Volatile
+  private var incomingCallWakeLock: PowerManager.WakeLock? = null
+
   fun stopIncomingCallAlert() {
+    activeAlertGeneration.incrementAndGet()
+    releaseIncomingCallWakeLock()
     IncomingCallFloatingOverlay.dismiss(context)
     runCatching {
       activeCallRingtone?.stop()
@@ -572,18 +622,33 @@ class DeviceNotificationAdapter(private val context: Context) {
 
   @Suppress("DEPRECATION")
   private fun acquireBriefWakeLock() {
-    runCatching {
-      val pm = powerManager ?: return
-      val screenLock = runCatching {
-        pm.newWakeLock(
-          PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
-          "KaibaCell:IncomingCallScreenWake",
-        )
-      }.getOrElse {
-        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KaibaCell:IncomingCallWake")
+    synchronized(this) {
+      releaseIncomingCallWakeLock()
+      runCatching {
+        val pm = powerManager ?: return
+        val screenLock = runCatching {
+          pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+            "KaibaCell:IncomingCallScreenWake",
+          )
+        }.getOrElse {
+          pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KaibaCell:IncomingCallWake")
+        }
+        screenLock.setReferenceCounted(false)
+        screenLock.acquire(8_000L)
+        incomingCallWakeLock = screenLock
       }
-      screenLock.setReferenceCounted(false)
-      screenLock.acquire(8_000L)
+    }
+  }
+
+  private fun releaseIncomingCallWakeLock() {
+    synchronized(this) {
+      runCatching {
+        if (incomingCallWakeLock?.isHeld == true) {
+          incomingCallWakeLock?.release()
+        }
+      }
+      incomingCallWakeLock = null
     }
   }
 

@@ -162,6 +162,17 @@ interface SignalingTransport {
   fun disconnect()
 }
 
+object ReconnectBackoffPolicy {
+  fun nextDelayMillis(attempt: Int, idleInBackground: Boolean = false): Long {
+    val base = when {
+      attempt <= 0 -> 5_000L
+      attempt == 1 -> 10_000L
+      else -> 30_000L
+    }
+    return if (idleInBackground) (base * 2L).coerceAtMost(60_000L) else base
+  }
+}
+
 /**
  * Pluggable WebSocket signaling client (`ws://<local-ip>:<port>`) using OkHttp.
  * Easily connects to the built-in [LocalLanWebSocketServer] or any external LAN WebSocket server.
@@ -173,7 +184,7 @@ class WebSocketSignalingTransport : SignalingTransport {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
   private val client = OkHttpClient.Builder()
     .readTimeout(0, TimeUnit.MILLISECONDS)
-    .pingInterval(15, TimeUnit.SECONDS)
+    .pingInterval(45, TimeUnit.SECONDS)
     .build()
 
   private var webSocket: WebSocket? = null
@@ -184,6 +195,9 @@ class WebSocketSignalingTransport : SignalingTransport {
 
   @Volatile
   private var manuallyDisconnected = false
+
+  @Volatile
+  private var isLowPowerBackground = false
 
   @Volatile
   var isConnected: Boolean = false
@@ -199,6 +213,15 @@ class WebSocketSignalingTransport : SignalingTransport {
   private val outboundQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
   private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 64)
   override val events: SharedFlow<SignalingEvent> = _events.asSharedFlow()
+
+  fun setBackgroundIdle(idle: Boolean) {
+    if (isLowPowerBackground == idle) return
+    isLowPowerBackground = idle
+    val ws = webSocket
+    if (isConnected && ws != null && !manuallyDisconnected) {
+      startHeartbeat(ws)
+    }
+  }
 
   fun setLocalPeerId(peerId: String) {
     localPeerId = peerId.trim()
@@ -286,8 +309,9 @@ class WebSocketSignalingTransport : SignalingTransport {
     heartbeatJob?.cancel()
     heartbeatJob = scope.launch {
       while (isConnected && !manuallyDisconnected) {
-        kotlinx.coroutines.delay(15_000L)
-        if (isConnected) {
+        val intervalMs = if (isLowPowerBackground) 60_000L else 20_000L
+        kotlinx.coroutines.delay(intervalMs)
+        if (isConnected && !manuallyDisconnected) {
           runCatching { socket.send("{\"type\":\"ping\"}") }
         }
       }
@@ -304,12 +328,7 @@ class WebSocketSignalingTransport : SignalingTransport {
       _events.emit(SignalingEvent.Reconnecting(attemptNum, "محاولة إعادة الاتصال بخادم الإشارة ($attemptNum)..."))
     }
     reconnectJob = scope.launch {
-      val delayMs = when (reconnectAttempts) {
-        0 -> 1_500L
-        1 -> 3_000L
-        2 -> 6_000L
-        else -> 10_000L
-      }
+      val delayMs = ReconnectBackoffPolicy.nextDelayMillis(reconnectAttempts, isLowPowerBackground)
       reconnectAttempts++
       kotlinx.coroutines.delay(delayMs)
       if (!manuallyDisconnected && !isConnected && lastEndpointUrl == endpoint) {

@@ -8,10 +8,10 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ConversationDao {
-  @Query("SELECT * FROM conversations ORDER BY lastTimestampMillis DESC")
+  @Query("SELECT * FROM conversations ORDER BY isPinned DESC, lastTimestampMillis DESC")
   fun observeConversations(): Flow<List<ConversationEntity>>
 
-  @Query("SELECT * FROM conversations ORDER BY lastTimestampMillis DESC")
+  @Query("SELECT * FROM conversations ORDER BY isPinned DESC, lastTimestampMillis DESC")
   suspend fun getAllConversations(): List<ConversationEntity>
 
   @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
@@ -25,6 +25,12 @@ interface ConversationDao {
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertAll(entities: List<ConversationEntity>)
+
+  @Query("UPDATE conversations SET isPinned = :isPinned WHERE id = :id")
+  suspend fun setPinned(id: String, isPinned: Boolean)
+
+  @Query("UPDATE conversations SET unreadCount = 0 WHERE unreadCount != 0")
+  suspend fun markAllAsRead()
 
   @Query("DELETE FROM conversations WHERE id = :id")
   suspend fun deleteById(id: String)

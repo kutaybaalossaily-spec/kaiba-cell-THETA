@@ -173,6 +173,7 @@ class WorkspaceRepository(private val context: Context) {
         lastTimestampMillis = bestLastTs,
         unreadCount = duplicates.maxOfOrNull { it.unreadCount } ?: 0,
         isMuted = duplicates.any { it.isMuted },
+        isPinned = duplicates.any { it.isPinned },
         pinnedMessageId = duplicates.firstNotNullOfOrNull { it.pinnedMessageId?.takeIf { p -> p.isNotBlank() } },
         disappearingDurationMillis = duplicates.maxOfOrNull { it.disappearingDurationMillis } ?: 0L,
       )
@@ -520,6 +521,36 @@ class WorkspaceRepository(private val context: Context) {
     }.getOrNull()
   }
 
+  suspend fun inspectUriMetadata(uri: Uri): Triple<String, String, Long> = withContext(Dispatchers.IO) {
+    val resolver = context.contentResolver
+    val rawMimeType = runCatching { resolver.getType(uri) }.getOrNull() ?: "application/octet-stream"
+    var fileName = "ملف_مرفق"
+    var sizeBytes = 0L
+    runCatching {
+      resolver.query(uri, null, null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (nameIdx >= 0) {
+            fileName = cursor.getString(nameIdx) ?: fileName
+          }
+          val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+          if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+            sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+          }
+        }
+      }
+    }
+    if (sizeBytes <= 0L) {
+      runCatching {
+        resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+          if (afd.length > 0L) sizeBytes = afd.length
+        }
+      }
+    }
+    val effectiveMime = resolveEffectiveMimeType(fileName, rawMimeType)
+    Triple(fileName, effectiveMime, sizeBytes)
+  }
+
   private suspend fun compressOversizedImageOffMain(
     sourceFile: File,
     originalFileName: String,
@@ -745,6 +776,7 @@ class WorkspaceRepository(private val context: Context) {
               put("lastTimestampMillis", c.lastTimestampMillis)
               put("unreadCount", c.unreadCount)
               put("isMuted", c.isMuted)
+              put("isPinned", c.isPinned)
               if (!c.pinnedMessageId.isNullOrBlank()) put("pinnedMessageId", c.pinnedMessageId)
               if (c.disappearingDurationMillis > 0L) {
                 put("disappearingDurationMillis", c.disappearingDurationMillis)
@@ -787,6 +819,7 @@ class WorkspaceRepository(private val context: Context) {
                   if (msg.replyToPreview != null) put("replyToPreview", msg.replyToPreview)
                   if (msg.isEdited) put("isEdited", true)
                   if (msg.expiryTimeMillis != null) put("expiryTimeMillis", msg.expiryTimeMillis)
+                  if (!msg.failureReason.isNullOrBlank()) put("failureReason", msg.failureReason)
                   put("reactions", JSONObject().apply {
                     msg.reactions.forEach { (emoji, users) ->
                       put(emoji, JSONArray(users))
@@ -874,6 +907,7 @@ class WorkspaceRepository(private val context: Context) {
             lastTimestampMillis = o.safeLong("lastTimestampMillis", 0L),
             unreadCount = o.safeInt("unreadCount", 0).coerceAtLeast(0),
             isMuted = o.safeBoolean("isMuted", false),
+            isPinned = o.safeBoolean("isPinned", false),
             pinnedMessageId = o.safeString("pinnedMessageId").ifBlank { null },
             disappearingDurationMillis = o.safeLong("disappearingDurationMillis", 0L).coerceAtLeast(0L),
           )
@@ -949,6 +983,7 @@ class WorkspaceRepository(private val context: Context) {
                 attachment = att,
                 isEdited = mo.safeBoolean("isEdited", false),
                 expiryTimeMillis = mo.safeLong("expiryTimeMillis", 0L).takeIf { it > 0L },
+                failureReason = mo.safeString("failureReason").ifBlank { null },
               )
             )
           }

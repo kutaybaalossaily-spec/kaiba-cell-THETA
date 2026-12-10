@@ -29,6 +29,7 @@ fun deterministicDirectConversationId(rawPeerId: String): String {
   tableName = "conversations",
   indices = [
     Index(value = ["peerId"], unique = true),
+    Index(value = ["isPinned"]),
   ],
 )
 data class ConversationEntity(
@@ -45,6 +46,7 @@ data class ConversationEntity(
   val lastTimestampMillis: Long = 0L,
   val unreadCount: Int = 0,
   val isMuted: Boolean = false,
+  val isPinned: Boolean = false,
   val pinnedMessageId: String? = null,
   val disappearingDurationMillis: Long = 0L,
 ) {
@@ -65,6 +67,7 @@ data class ConversationEntity(
       lastTimestampMillis = lastTimestampMillis,
       unreadCount = unreadCount.coerceAtLeast(0),
       isMuted = isMuted,
+      isPinned = isPinned,
       pinnedMessageId = pinnedMessageId?.takeIf { it.isNotBlank() },
       disappearingDurationMillis = disappearingDurationMillis.coerceAtLeast(0L),
     )
@@ -102,6 +105,7 @@ data class ConversationEntity(
         lastTimestampMillis = conv.lastTimestampMillis,
         unreadCount = conv.unreadCount.coerceAtLeast(0),
         isMuted = conv.isMuted,
+        isPinned = conv.isPinned,
         pinnedMessageId = conv.pinnedMessageId?.takeIf { it.isNotBlank() },
         disappearingDurationMillis = conv.disappearingDurationMillis.coerceAtLeast(0L),
       )

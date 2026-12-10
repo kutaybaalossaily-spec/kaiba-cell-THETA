@@ -43,6 +43,7 @@ googleid = "1.1.1"
 streamWebrtc = "1.3.10"
 zxingCore = "3.5.4"
 jupnp = "2.7.1"
+media3 = "1.11.1"
 
 
 [libraries]
@@ -101,6 +102,8 @@ stream-webrtc-android = { group = "io.getstream", name = "stream-webrtc-android"
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCore" }
 jupnp-core = { group = "org.jupnp", name = "org.jupnp", version.ref = "jupnp" }
 jupnp-support = { group = "org.jupnp", name = "org.jupnp.support", version.ref = "jupnp" }
+androidx-media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
+androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 
 
 [plugins]

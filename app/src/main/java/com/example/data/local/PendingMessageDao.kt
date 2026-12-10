@@ -45,17 +45,32 @@ interface PendingMessageDao {
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertPendingMessages(entities: List<PendingMessageEntity>)
 
-  @Query("UPDATE pending_outgoing_messages SET status = :status WHERE messageId = :messageId")
+  @Query("UPDATE pending_outgoing_messages SET status = :status, failureReason = NULL WHERE messageId = :messageId")
   suspend fun updateStatus(messageId: String, status: String)
 
   @Query("UPDATE pending_outgoing_messages SET status = :status, retryCount = :retryCount WHERE messageId = :messageId")
   suspend fun updateStatusAndRetry(messageId: String, status: String, retryCount: Int)
 
+  @Query(
+    "UPDATE pending_outgoing_messages " +
+      "SET status = :status, retryCount = :retryCount, failureReason = :failureReason " +
+      "WHERE messageId = :messageId"
+  )
+  suspend fun updateStatusAndFailure(
+    messageId: String,
+    status: String,
+    retryCount: Int,
+    failureReason: String?,
+  )
+
   @Query("UPDATE pending_outgoing_messages SET status = 'PENDING' WHERE status = 'SENDING'")
   suspend fun resetStuckSendingToPending()
 
-  @Query("UPDATE pending_outgoing_messages SET status = 'SENT' WHERE messageId IN (:messageIds)")
+  @Query("UPDATE pending_outgoing_messages SET status = 'SENT', failureReason = NULL WHERE messageId IN (:messageIds)")
   suspend fun markSentBatch(messageIds: List<String>)
+
+  @Query("DELETE FROM pending_outgoing_messages WHERE messageId = :messageId")
+  suspend fun deleteByMessageId(messageId: String)
 
   @Query("DELETE FROM pending_outgoing_messages WHERE conversationId = :conversationId")
   suspend fun deleteByConversation(conversationId: String)

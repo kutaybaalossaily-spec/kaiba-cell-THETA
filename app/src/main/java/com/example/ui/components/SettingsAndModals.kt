@@ -5,21 +5,21 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -77,6 +77,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -90,6 +91,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -99,9 +101,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.crypto.AppLockPinHasher
+import com.example.media.MediaDeviceEnumerator
 import com.example.media.QrMatrixHelper
 import com.example.model.AppLanguage
 import com.example.model.AppThemeMode
@@ -228,26 +232,60 @@ fun SettingsModal(
     ) {
       Text(strings.settingsTitle, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = colors.textPrimary)
 
-      PrimaryScrollableTabRow(
-        selectedTabIndex = uiState.activeSettingsTab.ordinal,
-        containerColor = colors.cardElevated,
-        contentColor = colors.accentTeal,
-        edgePadding = 4.dp,
+      Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = colors.cardElevated,
+        border = BorderStroke(1.dp, colors.border),
+        modifier = Modifier.fillMaxWidth(),
       ) {
-        SettingsTab.entries.forEach { tab ->
-          Tab(
-            selected = uiState.activeSettingsTab == tab,
-            onClick = { onSelectTab(tab) },
-            text = {
-              Text(
-                text = settingsTabLabel(tab, uiState.appLanguage),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelMedium,
-              )
-            },
-            modifier = Modifier.testTag("settings_tab_${tab.name.lowercase()}"),
-          )
+        PrimaryScrollableTabRow(
+          selectedTabIndex = uiState.activeSettingsTab.ordinal,
+          containerColor = Color.Transparent,
+          contentColor = colors.accentTeal,
+          edgePadding = 12.dp,
+          indicator = {
+            TabRowDefaults.PrimaryIndicator(
+              modifier = Modifier.tabIndicatorOffset(
+                selectedTabIndex = uiState.activeSettingsTab.ordinal,
+                matchContentSize = true,
+              ),
+              width = Dp.Unspecified,
+              height = 3.dp,
+              color = colors.accentTeal,
+            )
+          },
+          divider = {},
+        ) {
+          SettingsTab.entries.forEach { tab ->
+            val selected = uiState.activeSettingsTab == tab
+            Tab(
+              selected = selected,
+              onClick = { onSelectTab(tab) },
+              selectedContentColor = colors.accentTeal,
+              unselectedContentColor = colors.textSecondary,
+              text = {
+                Box(
+                  modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (selected) colors.accentTealSurface else Color.Transparent)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = settingsTabLabel(tab, uiState.appLanguage),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Visible,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                  )
+                }
+              },
+              modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("settings_tab_${tab.name.lowercase()}"),
+            )
+          }
         }
       }
 
@@ -603,22 +641,41 @@ fun SettingsModal(
                       }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                       OutlinedButton(
                         onClick = onExportBackup,
-                        modifier = Modifier.weight(1f).height(48.dp).testTag("export_backup_button"),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                          .weight(1f)
+                          .defaultMinSize(minHeight = 48.dp)
+                          .testTag("export_backup_button"),
                       ) {
                         Icon(Icons.Rounded.Download, contentDescription = null, tint = colors.accentTeal, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(strings.exportJsonBtn)
+                        Text(
+                          text = strings.exportJsonBtn,
+                          maxLines = 2,
+                          textAlign = TextAlign.Center,
+                        )
                       }
                       OutlinedButton(
                         onClick = onImportBackup,
-                        modifier = Modifier.weight(1f).height(48.dp).testTag("import_backup_button"),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                          .weight(1f)
+                          .defaultMinSize(minHeight = 48.dp)
+                          .testTag("import_backup_button"),
                       ) {
                         Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(strings.importJsonBtn)
+                        Text(
+                          text = strings.importJsonBtn,
+                          maxLines = 2,
+                          textAlign = TextAlign.Center,
+                        )
                       }
                     }
 
@@ -994,9 +1051,10 @@ fun SettingsModal(
                       contentColor = colors.onAccent,
                     ),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                     modifier = Modifier
                       .weight(1f)
-                      .height(48.dp)
+                      .defaultMinSize(minHeight = 48.dp)
                       .testTag("save_bootstrap_node_button"),
                   ) {
                     Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1004,8 +1062,9 @@ fun SettingsModal(
                     Text(
                       text = if (bootstrapSavedNotice) strings.saveChangesSaved else strings.extra.saveBootstrapBtn,
                       fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
+                      maxLines = 2,
+                      softWrap = true,
+                      textAlign = TextAlign.Center,
                     )
                   }
 
@@ -1020,9 +1079,10 @@ fun SettingsModal(
                     },
                     enabled = bootstrapDraft.isNotBlank() || uiState.signaling.customBootstrapUrl.isNotBlank(),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                     modifier = Modifier
                       .weight(1f)
-                      .height(48.dp)
+                      .defaultMinSize(minHeight = 48.dp)
                       .testTag("connect_bootstrap_node_button"),
                   ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
@@ -1031,8 +1091,9 @@ fun SettingsModal(
                       text = strings.extra.connectBootstrapBtn,
                       color = colors.accentSky,
                       fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
+                      maxLines = 2,
+                      softWrap = true,
+                      textAlign = TextAlign.Center,
                     )
                   }
                 }
@@ -1148,34 +1209,71 @@ fun SettingsModal(
                     color = colors.textSecondary,
                   )
 
-                  Button(
-                    onClick = {
-                      onSaveTurnSettings(turnUrlDraft, turnUsernameDraft, turnPasswordDraft)
-                      turnSavedNotice = true
-                      Toast.makeText(
-                        context,
-                        if (strings.isArabic) "تم حفظ إعدادات TURN" else "TURN settings saved",
-                        Toast.LENGTH_SHORT,
-                      ).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                      containerColor = colors.accentTeal,
-                      contentColor = colors.onAccent,
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .height(48.dp)
-                      .testTag("save_turn_settings_button"),
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                   ) {
-                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                      text = if (turnSavedNotice) strings.saveChangesSaved else strings.extra.saveTurnSettingsBtn,
-                      fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
+                    Button(
+                      onClick = {
+                        onSaveTurnSettings(turnUrlDraft, turnUsernameDraft, turnPasswordDraft)
+                        turnSavedNotice = true
+                        Toast.makeText(
+                          context,
+                          if (strings.isArabic) "تم حفظ إعدادات TURN" else "TURN settings saved",
+                          Toast.LENGTH_SHORT,
+                        ).show()
+                      },
+                      colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accentTeal,
+                        contentColor = colors.onAccent,
+                      ),
+                      shape = RoundedCornerShape(14.dp),
+                      contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                      modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("save_turn_settings_button"),
+                    ) {
+                      Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                      Spacer(modifier = Modifier.width(6.dp))
+                      Text(
+                        text = if (turnSavedNotice) strings.saveChangesSaved else strings.extra.saveTurnAddressBtn,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        softWrap = true,
+                        textAlign = TextAlign.Center,
+                      )
+                    }
+
+                    OutlinedButton(
+                      onClick = {
+                        onSaveTurnSettings(turnUrlDraft, turnUsernameDraft, turnPasswordDraft)
+                        turnSavedNotice = true
+                        onReconnectSignaling()
+                        Toast.makeText(
+                          context,
+                          if (strings.isArabic) "جاري الاتصال بالخادم..." else "Connecting to server...",
+                          Toast.LENGTH_SHORT,
+                        ).show()
+                      },
+                      shape = RoundedCornerShape(14.dp),
+                      contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                      modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("connect_turn_server_button"),
+                    ) {
+                      Icon(Icons.Rounded.Refresh, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
+                      Spacer(modifier = Modifier.width(6.dp))
+                      Text(
+                        text = strings.extra.connectTurnServerBtn,
+                        color = colors.accentSky,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        softWrap = true,
+                        textAlign = TextAlign.Center,
+                      )
+                    }
                   }
                 }
               }
@@ -1300,25 +1398,37 @@ fun SettingsModal(
                     ) {
                       OutlinedButton(
                         onClick = onReconnectSignaling,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
                           .weight(1f)
-                          .height(48.dp)
+                          .defaultMinSize(minHeight = 48.dp)
                           .testTag("reconnect_signaling_button"),
                       ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, tint = colors.accentTeal, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(strings.reconnectSignalingBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                          text = strings.reconnectSignalingBtn,
+                          maxLines = 2,
+                          softWrap = true,
+                          textAlign = TextAlign.Center,
+                        )
                       }
                       OutlinedButton(
                         onClick = onTestNotification,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
                           .weight(1f)
-                          .height(48.dp)
+                          .defaultMinSize(minHeight = 48.dp)
                           .testTag("network_test_notification_button"),
                       ) {
                         Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = colors.accentSky, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(strings.testNotificationShortBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                          text = strings.testNotificationShortBtn,
+                          maxLines = 2,
+                          softWrap = true,
+                          textAlign = TextAlign.Center,
+                        )
                       }
                     }
 
@@ -1479,6 +1589,9 @@ private fun DeviceSelectorGroup(
 ) {
   val colors = MirsalTheme.colors
   val strings = LocalStrings.current
+  val uniqueItems = remember(items) {
+    MediaDeviceEnumerator.deduplicateAudioDevices(items)
+  }
 
   Surface(
     shape = MaterialTheme.shapes.medium,
@@ -1487,17 +1600,18 @@ private fun DeviceSelectorGroup(
   ) {
     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
       Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = colors.accentTeal)
-      if (items.isEmpty()) {
+      if (uniqueItems.isEmpty()) {
         Text(strings.noDevicesAvailable, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
       } else {
-        items.forEach { item ->
+        uniqueItems.forEach { item ->
           val selected = item.id == selectedId
           Row(
             modifier = Modifier
               .fillMaxWidth()
+              .defaultMinSize(minHeight = 48.dp)
               .clip(RoundedCornerShape(8.dp))
               .clickable { onSelect(item.id) }
-              .padding(vertical = 6.dp, horizontal = 4.dp),
+              .padding(vertical = 8.dp, horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {

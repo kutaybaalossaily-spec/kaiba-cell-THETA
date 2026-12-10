@@ -106,6 +106,12 @@ class MirsalViewModel(application: Application) : AndroidViewModel(application) 
 
   fun toggleMuteActiveConversation() = engine.toggleMuteActiveConversation()
 
+  fun togglePinConversation(conversationId: String) = engine.togglePinConversation(conversationId)
+
+  fun markAllConversationsAsRead() = engine.markAllConversationsAsRead()
+
+  fun purgeExpiredMessages() = engine.purgeExpiredMessagesNow()
+
   fun clearActiveConversationMessages() = engine.clearActiveConversationMessages()
 
   fun acceptPendingRequest(requestId: String) = engine.acceptPendingRequest(requestId)
@@ -152,6 +158,9 @@ class MirsalViewModel(application: Application) : AndroidViewModel(application) 
 
   fun sendFileAttachment(uri: Uri, isViewOnce: Boolean = false) =
     engine.sendFileAttachment(uri, isViewOnce)
+
+  fun retryOutgoingMessage(conversationId: String, messageId: String) =
+    engine.retryOutgoingMessage(messageId, conversationId)
 
   fun markViewOnceOpened(conversationId: String, messageId: String, attachmentId: String) =
     engine.markViewOnceOpened(conversationId, messageId, attachmentId)

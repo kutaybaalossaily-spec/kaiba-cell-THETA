@@ -171,11 +171,20 @@ class DecentralizedMeshSignaling {
   private var myIdentity: LocalCryptoIdentity? = null
   private var myDisplayName: String = ""
 
+  @Volatile
+  private var isLowPowerBackground = false
+
   private val _relayStatusMap = MutableStateFlow<Map<String, Boolean>>(emptyMap())
   val relayStatusMap: StateFlow<Map<String, Boolean>> = _relayStatusMap.asStateFlow()
 
   private val _events = MutableSharedFlow<MeshSignalEvent>(extraBufferCapacity = 64)
   val events: SharedFlow<MeshSignalEvent> = _events.asSharedFlow()
+
+  fun setBackgroundIdle(idle: Boolean) {
+    if (isLowPowerBackground == idle) return
+    isLowPowerBackground = idle
+    relays.values.forEach { it.refreshKeepAliveInterval() }
+  }
 
   fun start(
     identity: LocalCryptoIdentity,
@@ -769,6 +778,7 @@ class DecentralizedMeshSignaling {
     private var pingJob: Job? = null
     private var reconnectJob: Job? = null
     private var closedManually = false
+    private var reconnectAttempts = 0
     private val rxBuffer = ByteArrayOutputStream()
 
     @Volatile
@@ -778,6 +788,13 @@ class DecentralizedMeshSignaling {
     @Volatile
     var isReconnecting: Boolean = false
       private set
+
+    fun refreshKeepAliveInterval() {
+      val ws = webSocket
+      if (isMqttReady && ws != null && !closedManually) {
+        startKeepAlive(ws)
+      }
+    }
 
     fun connect() {
       if (closedManually) return
@@ -848,8 +865,10 @@ class DecentralizedMeshSignaling {
       pingJob?.cancel()
       publishStatusSnapshot()
       if (!closedManually && reconnectJob?.isActive != true) {
+        val delayMs = ReconnectBackoffPolicy.nextDelayMillis(reconnectAttempts, isLowPowerBackground)
+        reconnectAttempts++
         reconnectJob = scope.launch {
-          delay(5000L)
+          delay(delayMs)
           if (!closedManually) connect()
         }
       }
@@ -904,6 +923,7 @@ class DecentralizedMeshSignaling {
             }
           }
           9 -> { // SUBACK
+            reconnectAttempts = 0
             isMqttReady = true
             isReconnecting = false
             publishStatusSnapshot()
@@ -929,9 +949,10 @@ class DecentralizedMeshSignaling {
     private fun startKeepAlive(ws: WebSocket) {
       pingJob?.cancel()
       pingJob = scope.launch {
-        while (isActive && isMqttReady) {
-          delay(25_000L)
-          if (isMqttReady) {
+        while (isActive && isMqttReady && !closedManually) {
+          val pingDelayMs = if (isLowPowerBackground) 90_000L else 30_000L
+          delay(pingDelayMs)
+          if (isMqttReady && !closedManually) {
             runCatching { ws.send(byteArrayOf(0xC0.toByte(), 0x00).toByteString()) }
           }
         }
@@ -945,7 +966,7 @@ class DecentralizedMeshSignaling {
       write(0x04) // MQTT 3.1.1
       write(0x02) // Clean Session
       write(0x00)
-      write(45)   // KeepAlive 45s
+      write(120)  // KeepAlive 120s (supports 90s low-power background ping)
       writeMqttString(clientId)
     }.toByteArray()
     return wrapMqttPacket(0x10, body)

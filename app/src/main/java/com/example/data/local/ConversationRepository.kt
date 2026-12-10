@@ -49,6 +49,17 @@ class ConversationRepository(
     }
   }
 
+  suspend fun setPinned(id: String, isPinned: Boolean) = withContext(Dispatchers.IO) {
+    val cleanId = id.trim()
+    if (cleanId.isNotEmpty()) {
+      dao.setPinned(cleanId, isPinned)
+    }
+  }
+
+  suspend fun markAllAsRead() = withContext(Dispatchers.IO) {
+    dao.markAllAsRead()
+  }
+
   suspend fun deleteById(id: String) = withContext(Dispatchers.IO) {
     val cleanId = id.trim()
     if (cleanId.isNotEmpty()) {

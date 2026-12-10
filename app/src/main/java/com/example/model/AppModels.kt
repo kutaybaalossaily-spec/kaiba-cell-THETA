@@ -100,6 +100,7 @@ data class ConversationThread(
   val lastTimestampMillis: Long = System.currentTimeMillis(),
   val unreadCount: Int = 0,
   val isMuted: Boolean = false,
+  val isPinned: Boolean = false,
   val pinnedMessageId: String? = null,
   val disappearingDurationMillis: Long = 0L,
 )
@@ -139,6 +140,7 @@ data class ChatMessage(
   val attachment: AttachmentInfo? = null,
   val isEdited: Boolean = false,
   val expiryTimeMillis: Long? = null,
+  val failureReason: String? = null,
 )
 
 @Immutable
@@ -419,6 +421,7 @@ data class MirsalUiState(
   val replyingToMessage: ChatMessage? = null,
   val voiceRecording: VoiceRecordingState = VoiceRecordingState(),
   val playingAttachmentId: String? = null,
+  val fileTransferProgressByFileId: Map<String, Float> = emptyMap(),
   val connectionStatus: ConnectionStatus = ConnectionStatus.LOCKED,
   val callState: CallState = CallState(),
   val currentVideoQuality: VideoQuality = VideoQuality.AUTO,

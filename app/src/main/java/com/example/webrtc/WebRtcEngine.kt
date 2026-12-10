@@ -53,6 +53,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -92,6 +93,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.DatagramPacket
+import java.util.concurrent.atomic.AtomicInteger
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -109,6 +111,41 @@ data class RemotePeerMediaState(
   val isDataChannelOpen: Boolean = false,
 )
 
+enum class FileTransferOutcome {
+  SENT,
+  CHANNEL_NOT_OPEN,
+  FAILED_INTERNAL_OR_SIZE,
+}
+
+internal object DataChannelHeartbeatPolicy {
+  const val HEARTBEAT_INTERVAL_MS = 10_000L
+  const val HEARTBEAT_TIMEOUT_MS = 22_000L
+
+  fun isTimedOut(
+    nowMs: Long,
+    lastActivityAtMs: Long,
+    timeoutMs: Long = HEARTBEAT_TIMEOUT_MS,
+  ): Boolean = lastActivityAtMs > 0L && (nowMs - lastActivityAtMs) > timeoutMs
+}
+
+internal object FileTransferProgressThrottle {
+  const val MIN_EMIT_INTERVAL_MS = 100L
+  const val MIN_PROGRESS_DELTA = 0.02f
+
+  fun shouldEmit(
+    progress: Float,
+    lastEmittedProgress: Float,
+    nowMs: Long,
+    lastEmittedAtMs: Long,
+  ): Boolean {
+    if (progress >= 1f && lastEmittedProgress < 1f) return true
+    if (lastEmittedAtMs <= 0L) return true
+    val timeElapsed = nowMs - lastEmittedAtMs
+    val delta = kotlin.math.abs(progress - lastEmittedProgress)
+    return timeElapsed >= MIN_EMIT_INTERVAL_MS && delta >= MIN_PROGRESS_DELTA
+  }
+}
+
 sealed interface WebRtcEvent {
   data class LocalDescriptionReady(
     val peerKey: String,
@@ -121,6 +158,7 @@ sealed interface WebRtcEvent {
   data class IceGatheringChanged(val peerKey: String, val isGathering: Boolean) : WebRtcEvent
   data class IceConnectionStateChanged(val peerKey: String, val state: PeerConnection.IceConnectionState) : WebRtcEvent
   data class DataChannelStateChanged(val peerKey: String, val isOpen: Boolean) : WebRtcEvent
+  data class PeerHeartbeatTimedOut(val peerKey: String) : WebRtcEvent
   data class ChatMessageReceived(
     val id: String,
     val conversationId: String,
@@ -633,6 +671,9 @@ private class PeerSessionSlot(val peerKey: String) {
   var lastNetworkUiEmitMs: Long = 0L
   var iceRestartJob: Job? = null
   var lastIceRestartAtMs: Long = 0L
+  @Volatile var lastHeartbeatSentAtMs: Long = 0L
+  @Volatile var lastPeerActivityAtMs: Long = 0L
+  @Volatile var heartbeatTimedOut: Boolean = false
   val gatheredCandidates: MutableList<IceCandidate> = java.util.Collections.synchronizedList(mutableListOf())
   val pendingRemoteCandidates: MutableList<IceCandidate> = java.util.Collections.synchronizedList(mutableListOf())
 }
@@ -790,6 +831,8 @@ class WebRtcEngine(context: Context) {
     internal const val MAX_BUFFERED_AMOUNT_BYTES = 1L * 1024L * 1024L
     internal const val BUFFER_POLL_DELAY_MS = 25L
     internal const val FILE_SEND_TIMEOUT_MS = 60_000L
+    internal const val DC_HEARTBEAT_INTERVAL_MS = DataChannelHeartbeatPolicy.HEARTBEAT_INTERVAL_MS
+    internal const val DC_HEARTBEAT_TIMEOUT_MS = DataChannelHeartbeatPolicy.HEARTBEAT_TIMEOUT_MS
 
     internal val FAST_PUBLIC_STUN_SERVERS: List<String> = listOf(
       "stun:stun.l.google.com:19302",
@@ -865,6 +908,8 @@ class WebRtcEngine(context: Context) {
     AdaptiveCallQualityPolicy.selectProfile(VideoQuality.AUTO, NetworkQualityLevel.UNKNOWN)
   private val statsMonitorLock = Any()
   private var statsMonitorJob: Job? = null
+  private val heartbeatLock = Any()
+  private var dcHeartbeatJob: Job? = null
   private var consecutiveWorseSamples: Int = 0
   private var consecutiveBetterSamples: Int = 0
 
@@ -900,6 +945,16 @@ class WebRtcEngine(context: Context) {
 
   private val _remotePeerMedia = MutableStateFlow<Map<String, RemotePeerMediaState>>(emptyMap())
   val remotePeerMedia: StateFlow<Map<String, RemotePeerMediaState>> = _remotePeerMedia.asStateFlow()
+
+  private val _fileTransferProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
+  val fileTransferProgress: StateFlow<Map<String, Float>> = _fileTransferProgress.asStateFlow()
+
+  private val activeOutboundTransfers = AtomicInteger(0)
+
+  fun hasActiveFileTransfers(): Boolean =
+    activeOutboundTransfers.get() > 0 ||
+      _fileTransferProgress.value.isNotEmpty() ||
+      incomingFileBuffers.isNotEmpty()
 
   @Volatile
   var isCallActive: Boolean = false
@@ -1424,8 +1479,11 @@ class WebRtcEngine(context: Context) {
 
   fun isCallMediaEnabled(): Boolean = isCallMediaAllowed
 
-  fun isPeerDataChannelOpen(peerKey: String): Boolean =
-    findBestSlot(peerKey)?.dataChannel?.state() == DataChannel.State.OPEN
+  fun isPeerDataChannelOpen(peerKey: String): Boolean {
+    val slot = findBestSlot(peerKey) ?: return false
+    if (slot.heartbeatTimedOut) return false
+    return runCatching { slot.dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
+  }
 
   fun activePeerCount(): Int = synchronized(sessionLock) {
     peerSessions.values.count { it.peerConnection != null }
@@ -1434,7 +1492,9 @@ class WebRtcEngine(context: Context) {
   fun openPeerKeys(): List<String> = synchronized(sessionLock) {
     peerSessions.entries
       .filter { (key, slot) ->
-        key != DEFAULT_PEER_KEY && runCatching { slot.dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
+        key != DEFAULT_PEER_KEY &&
+          !slot.heartbeatTimedOut &&
+          runCatching { slot.dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
       }
       .map { it.key }
   }
@@ -1491,6 +1551,9 @@ class WebRtcEngine(context: Context) {
           detectedPathType = existingPrimary.detectedPathType
           lastIceRestartAtMs = existingPrimary.lastIceRestartAtMs
           lastNetworkUiEmitMs = existingPrimary.lastNetworkUiEmitMs
+          lastHeartbeatSentAtMs = existingPrimary.lastHeartbeatSentAtMs
+          lastPeerActivityAtMs = existingPrimary.lastPeerActivityAtMs
+          heartbeatTimedOut = existingPrimary.heartbeatTimedOut
           existingPrimary.iceRestartJob?.cancel()
           existingPrimary.iceRestartJob = null
           synchronized(existingPrimary.gatheredCandidates) {
@@ -1518,7 +1581,8 @@ class WebRtcEngine(context: Context) {
           peerKey = key,
           hasVideo = slot.hasRemoteVideo,
           hasAudio = slot.hasRemoteAudio,
-          isDataChannelOpen = runCatching { slot.dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false),
+          isDataChannelOpen = !slot.heartbeatTimedOut &&
+            runCatching { slot.dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false),
         )
       }
     }
@@ -2311,7 +2375,9 @@ class WebRtcEngine(context: Context) {
   }
 
   private fun openDataChannels(): List<DataChannel> = synchronized(sessionLock) {
-    peerSessions.values.mapNotNull { it.dataChannel }
+    peerSessions.values
+      .filter { !it.heartbeatTimedOut }
+      .mapNotNull { it.dataChannel }
       .filter { runCatching { it.state() == DataChannel.State.OPEN }.getOrDefault(false) }
   }
 
@@ -2319,13 +2385,19 @@ class WebRtcEngine(context: Context) {
     if (!targetPeerKey.isNullOrBlank()) {
       val slot = findBestSlot(targetPeerKey)
       val dc = slot?.dataChannel
-      if (dc != null && runCatching { dc.state() == DataChannel.State.OPEN }.getOrDefault(false)) {
+      if (slot != null &&
+        !slot.heartbeatTimedOut &&
+        dc != null &&
+        runCatching { dc.state() == DataChannel.State.OPEN }.getOrDefault(false)
+      ) {
         listOf(dc)
       } else {
         emptyList()
       }
     } else {
-      peerSessions.values.mapNotNull { it.dataChannel }
+      peerSessions.values
+        .filter { !it.heartbeatTimedOut }
+        .mapNotNull { it.dataChannel }
         .filter { runCatching { it.state() == DataChannel.State.OPEN }.getOrDefault(false) }
     }
   }
@@ -2407,6 +2479,9 @@ class WebRtcEngine(context: Context) {
       return false
     }
     var chunkBuf: ByteArray? = ByteArray(FILE_CHUNK_SIZE_BYTES)
+    var lastEmittedProgress = 0f
+    var lastProgressEmitAtMs = System.currentTimeMillis()
+    _fileTransferProgress.update { it + (fileId to 0f) }
     try {
       val readBuffer = chunkBuf!!
       val totalChunks = ((totalSizeBytes + FILE_CHUNK_SIZE_BYTES - 1L) / FILE_CHUNK_SIZE_BYTES)
@@ -2449,9 +2524,17 @@ class WebRtcEngine(context: Context) {
           }
         }
         if (!sentAny) return false
+        val progress = ((index + 1).toFloat() / totalChunks.toFloat()).coerceIn(0f, 1f)
+        val nowMs = System.currentTimeMillis()
+        if (FileTransferProgressThrottle.shouldEmit(progress, lastEmittedProgress, nowMs, lastProgressEmitAtMs)) {
+          lastEmittedProgress = progress
+          lastProgressEmitAtMs = nowMs
+          _fileTransferProgress.update { it + (fileId to progress) }
+        }
       }
       return true
     } finally {
+      _fileTransferProgress.update { it - fileId }
       chunkBuf?.fill(0)
       chunkBuf = null
       runCatching { inputStream.close() }
@@ -2492,6 +2575,66 @@ class WebRtcEngine(context: Context) {
     }
   }
 
+  suspend fun sendFileOverDataChannelWithOutcome(
+    messageId: String,
+    conversationId: String,
+    senderId: String,
+    senderName: String,
+    fileId: String,
+    fileName: String,
+    mimeType: String,
+    sizeBytes: Long,
+    localPathOrUri: String,
+    isVoiceNote: Boolean,
+    durationSeconds: Long,
+    timestampMillis: Long,
+    targetPeerKey: String? = null,
+    isViewOnce: Boolean = false,
+    timeoutMs: Long = FILE_SEND_TIMEOUT_MS,
+  ): FileTransferOutcome = withContext(Dispatchers.IO) {
+    val targetChannels = resolveTargetDataChannels(targetPeerKey)
+    if (targetChannels.isEmpty()) {
+      Log.w("WebRtcEngine", "sendFileOverDataChannel aborted: DataChannel is not OPEN for target=$targetPeerKey")
+      return@withContext FileTransferOutcome.CHANNEL_NOT_OPEN
+    }
+    val resolvedSize = resolveAttachmentSizeBytes(localPathOrUri, sizeBytes)
+    if (resolvedSize <= 0L || resolvedSize > InboundPayloadSanitizer.MAX_FILE_BYTES) {
+      return@withContext FileTransferOutcome.FAILED_INTERNAL_OR_SIZE
+    }
+    activeOutboundTransfers.incrementAndGet()
+    try {
+      val stream = openAttachmentInputStream(localPathOrUri)
+        ?: return@withContext FileTransferOutcome.FAILED_INTERNAL_OR_SIZE
+      val completed = withTimeoutOrNull(timeoutMs) {
+        stream.use { input ->
+          streamChunksOverDataChannels(
+            inputStream = input,
+            targetChannels = targetChannels,
+            messageId = messageId,
+            conversationId = conversationId,
+            senderId = senderId,
+            senderName = senderName,
+            fileId = fileId,
+            fileName = fileName,
+            mimeType = mimeType,
+            totalSizeBytes = resolvedSize,
+            isVoiceNote = isVoiceNote,
+            durationSeconds = durationSeconds,
+            timestampMillis = timestampMillis,
+            isViewOnce = isViewOnce,
+          )
+        }
+      }
+      when {
+        completed == true -> FileTransferOutcome.SENT
+        resolveTargetDataChannels(targetPeerKey).isEmpty() -> FileTransferOutcome.CHANNEL_NOT_OPEN
+        else -> FileTransferOutcome.FAILED_INTERNAL_OR_SIZE
+      }
+    } finally {
+      activeOutboundTransfers.decrementAndGet()
+    }
+  }
+
   suspend fun sendFileOverDataChannel(
     messageId: String,
     conversationId: String,
@@ -2508,39 +2651,23 @@ class WebRtcEngine(context: Context) {
     targetPeerKey: String? = null,
     isViewOnce: Boolean = false,
     timeoutMs: Long = FILE_SEND_TIMEOUT_MS,
-  ): Boolean = withContext(Dispatchers.IO) {
-    val targetChannels = resolveTargetDataChannels(targetPeerKey)
-    if (targetChannels.isEmpty()) {
-      Log.w("WebRtcEngine", "sendFileOverDataChannel aborted: DataChannel is not OPEN for target=$targetPeerKey")
-      return@withContext false
-    }
-    val resolvedSize = resolveAttachmentSizeBytes(localPathOrUri, sizeBytes)
-    if (resolvedSize <= 0L || resolvedSize > InboundPayloadSanitizer.MAX_FILE_BYTES) {
-      return@withContext false
-    }
-    val completed = withTimeoutOrNull(timeoutMs) {
-      val stream = openAttachmentInputStream(localPathOrUri) ?: return@withTimeoutOrNull false
-      stream.use { input ->
-        streamChunksOverDataChannels(
-          inputStream = input,
-          targetChannels = targetChannels,
-          messageId = messageId,
-          conversationId = conversationId,
-          senderId = senderId,
-          senderName = senderName,
-          fileId = fileId,
-          fileName = fileName,
-          mimeType = mimeType,
-          totalSizeBytes = resolvedSize,
-          isVoiceNote = isVoiceNote,
-          durationSeconds = durationSeconds,
-          timestampMillis = timestampMillis,
-          isViewOnce = isViewOnce,
-        )
-      }
-    }
-    completed == true
-  }
+  ): Boolean = sendFileOverDataChannelWithOutcome(
+    messageId = messageId,
+    conversationId = conversationId,
+    senderId = senderId,
+    senderName = senderName,
+    fileId = fileId,
+    fileName = fileName,
+    mimeType = mimeType,
+    sizeBytes = sizeBytes,
+    localPathOrUri = localPathOrUri,
+    isVoiceNote = isVoiceNote,
+    durationSeconds = durationSeconds,
+    timestampMillis = timestampMillis,
+    targetPeerKey = targetPeerKey,
+    isViewOnce = isViewOnce,
+    timeoutMs = timeoutMs,
+  ) == FileTransferOutcome.SENT
 
   suspend fun sendFileOverDataChannel(
     messageId: String,
@@ -2562,27 +2689,32 @@ class WebRtcEngine(context: Context) {
     if (targetChannels.isEmpty() || bytes.isEmpty()) {
       return@withContext false
     }
-    val completed = withTimeoutOrNull(timeoutMs) {
-      ByteArrayInputStream(bytes).use { input ->
-        streamChunksOverDataChannels(
-          inputStream = input,
-          targetChannels = targetChannels,
-          messageId = messageId,
-          conversationId = conversationId,
-          senderId = senderId,
-          senderName = senderName,
-          fileId = fileId,
-          fileName = fileName,
-          mimeType = mimeType,
-          totalSizeBytes = bytes.size.toLong(),
-          isVoiceNote = isVoiceNote,
-          durationSeconds = durationSeconds,
-          timestampMillis = timestampMillis,
-          isViewOnce = isViewOnce,
-        )
+    activeOutboundTransfers.incrementAndGet()
+    try {
+      val completed = withTimeoutOrNull(timeoutMs) {
+        ByteArrayInputStream(bytes).use { input ->
+          streamChunksOverDataChannels(
+            inputStream = input,
+            targetChannels = targetChannels,
+            messageId = messageId,
+            conversationId = conversationId,
+            senderId = senderId,
+            senderName = senderName,
+            fileId = fileId,
+            fileName = fileName,
+            mimeType = mimeType,
+            totalSizeBytes = bytes.size.toLong(),
+            isVoiceNote = isVoiceNote,
+            durationSeconds = durationSeconds,
+            timestampMillis = timestampMillis,
+            isViewOnce = isViewOnce,
+          )
+        }
       }
+      completed == true
+    } finally {
+      activeOutboundTransfers.decrementAndGet()
     }
-    completed == true
   }
 
   fun sendFileMetadataOffer(
@@ -3150,6 +3282,72 @@ class WebRtcEngine(context: Context) {
     return sent
   }
 
+  private fun startDataChannelHeartbeatIfNeeded() {
+    synchronized(heartbeatLock) {
+      if (dcHeartbeatJob?.isActive == true) return
+      dcHeartbeatJob = processingScope.launch {
+        while (isActive) {
+          delay(DC_HEARTBEAT_INTERVAL_MS)
+          val slots = synchronized(sessionLock) { peerSessions.values.toList() }
+          val openSlots = slots.filter { slot ->
+            runCatching { slot.dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
+          }
+          if (openSlots.isEmpty()) {
+            break
+          }
+          val now = System.currentTimeMillis()
+          var mediaChanged = false
+          openSlots.forEach { slot ->
+            val dc = slot.dataChannel ?: return@forEach
+            if (slot.lastPeerActivityAtMs == 0L) {
+              slot.lastPeerActivityAtMs = now
+            }
+            if (!slot.heartbeatTimedOut &&
+              DataChannelHeartbeatPolicy.isTimedOut(now, slot.lastPeerActivityAtMs, DC_HEARTBEAT_TIMEOUT_MS)
+            ) {
+              slot.heartbeatTimedOut = true
+              mediaChanged = true
+              emitEvent(WebRtcEvent.PeerHeartbeatTimedOut(slot.peerKey))
+            } else {
+              val pingPayload = JSONObject().apply {
+                put("kind", "ctrl")
+                put("action", "dc_ping")
+                put("ts", now)
+              }
+              val sent = runCatching {
+                if (dc.state() != DataChannel.State.OPEN) {
+                  false
+                } else {
+                  val bytes = pingPayload.toString().toByteArray(Charsets.UTF_8)
+                  dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+                }
+              }.getOrDefault(false)
+              slot.lastHeartbeatSentAtMs = now
+              if (!sent && !slot.heartbeatTimedOut) {
+                slot.heartbeatTimedOut = true
+                mediaChanged = true
+                emitEvent(WebRtcEvent.PeerHeartbeatTimedOut(slot.peerKey))
+              }
+            }
+          }
+          if (mediaChanged) {
+            publishAggregateMediaState()
+          }
+        }
+        synchronized(heartbeatLock) {
+          dcHeartbeatJob = null
+        }
+      }
+    }
+  }
+
+  private fun stopDataChannelHeartbeat() {
+    synchronized(heartbeatLock) {
+      dcHeartbeatJob?.cancel()
+      dcHeartbeatJob = null
+    }
+  }
+
   private fun attachDataChannel(slot: PeerSessionSlot, channel: DataChannel) {
     val previous = slot.dataChannel
     if (previous != null && previous !== channel) {
@@ -3165,6 +3363,20 @@ class WebRtcEngine(context: Context) {
 
           override fun onStateChange() {
             val isOpen = runCatching { channel.state() == DataChannel.State.OPEN }.getOrDefault(false)
+            if (isOpen) {
+              slot.lastPeerActivityAtMs = System.currentTimeMillis()
+              slot.heartbeatTimedOut = false
+              startDataChannelHeartbeatIfNeeded()
+            } else {
+              val hasAnyOpen = synchronized(sessionLock) {
+                peerSessions.values.any {
+                  runCatching { it.dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
+                }
+              }
+              if (!hasAnyOpen) {
+                stopDataChannelHeartbeat()
+              }
+            }
             publishAggregateMediaState()
             emitEvent(WebRtcEvent.DataChannelStateChanged(slot.peerKey, isOpen))
           }
@@ -3175,6 +3387,13 @@ class WebRtcEngine(context: Context) {
               if (remaining <= 0 || remaining > MAX_DATA_CHANNEL_MESSAGE_BYTES) return
               val bytes = ByteArray(remaining)
               buffer.data.get(bytes)
+              slot.lastPeerActivityAtMs = System.currentTimeMillis()
+              val recoveredFromTimeout = slot.heartbeatTimedOut
+              if (recoveredFromTimeout) {
+                slot.heartbeatTimedOut = false
+                publishAggregateMediaState()
+                emitEvent(WebRtcEvent.DataChannelStateChanged(slot.peerKey, true))
+              }
               processingScope.launch(inboundMessageDispatcher) {
                 runCatching {
                   val raw = bytes.toString(Charsets.UTF_8)
@@ -3187,6 +3406,9 @@ class WebRtcEngine(context: Context) {
       )
     }
     if (runCatching { channel.state() == DataChannel.State.OPEN }.getOrDefault(false)) {
+      slot.lastPeerActivityAtMs = System.currentTimeMillis()
+      slot.heartbeatTimedOut = false
+      startDataChannelHeartbeatIfNeeded()
       publishAggregateMediaState()
       emitEvent(WebRtcEvent.DataChannelStateChanged(slot.peerKey, true))
     }
@@ -3459,6 +3681,19 @@ class WebRtcEngine(context: Context) {
                 packetLossPercent = lossPct,
               )
             )
+          }
+          "dc_ping" -> {
+            sendControlMessageToSlot(
+              slot,
+              JSONObject().apply {
+                put("kind", "ctrl")
+                put("action", "dc_pong")
+                put("ts", parsed.safeLong("ts", System.currentTimeMillis()))
+              },
+            )
+          }
+          "dc_pong" -> {
+            // Activity timestamp & timeout recovery are already updated on message receipt
           }
         }
       }
@@ -4450,6 +4685,7 @@ class WebRtcEngine(context: Context) {
     boundLocalRendererTrack = null
     runCatching { videoSource?.dispose() }
     videoSource = null
+    runCatching { surfaceTextureHelper?.stopListening() }
     runCatching { surfaceTextureHelper?.dispose() }
     surfaceTextureHelper = null
     if (localAudioTrack == null && !isCallActive) {
@@ -4612,6 +4848,9 @@ class WebRtcEngine(context: Context) {
     slot.iceRestartJob = null
     slot.lastIceRestartAtMs = 0L
     slot.lastNetworkUiEmitMs = 0L
+    slot.lastHeartbeatSentAtMs = 0L
+    slot.lastPeerActivityAtMs = 0L
+    slot.heartbeatTimedOut = false
     slot.remoteRenderer?.let { r -> runCatching { slot.remoteVideoTrack?.removeSink(r) } }
     slot.remoteRenderer = null
     slot.boundVideoTrack = null
@@ -4697,10 +4936,37 @@ class WebRtcEngine(context: Context) {
       }
     }
     slotsToDispose.forEach { disposeSlotResources(it) }
-    if (peerKey.isNullOrBlank()) {
+    val noRemainingPeers = synchronized(sessionLock) { peerSessions.isEmpty() }
+    if (!forIncomingRing && (peerKey.isNullOrBlank() || noRemainingPeers)) {
       disposePeerConnectionFactoryAndAudioModule()
+      forceReleaseAudio()
     }
     publishAggregateMediaState()
+  }
+
+  /**
+   * Releases all idle WebRTC PeerConnections, media tracks, AudioDeviceModule, PeerConnectionFactory,
+   * and UPnP multicast resources when the app enters background without an active call or file transfer.
+   */
+  fun releaseIdleResourcesForBackground() {
+    if (isCallActive || isCallMediaAllowed || hasActiveFileTransfers()) return
+    stopOutgoingRingbackTone()
+    stopNetworkStatsMonitor()
+    stopDataChannelHeartbeat()
+    stopAudioWatchdog()
+    stopVideo()
+    stopAudio()
+    val slotsToDispose = synchronized(sessionLock) {
+      peerSessions.values.toList().also { peerSessions.clear() }
+    }
+    slotsToDispose.forEach { disposeSlotResources(it) }
+    if (slotsToDispose.isNotEmpty()) {
+      publishAggregateMediaState()
+      emitEvent(WebRtcEvent.NetworkPathDetected(DEFAULT_PEER_KEY, NetworkPathType.UNKNOWN))
+    }
+    disposePeerConnectionFactoryAndAudioModule()
+    forceReleaseAudio()
+    upnpPortMapper.closePortMapping()
   }
 
   fun resetUnhealthyPeerSessions() {
@@ -4734,6 +5000,7 @@ class WebRtcEngine(context: Context) {
     // 1. إيقاف نغمة الانتظار والمراقبة وتدمير مسارات الصوت والفيديو
     stopOutgoingRingbackTone()
     stopNetworkStatsMonitor()
+    stopDataChannelHeartbeat()
     isCallActive = false
     isCallMediaAllowed = false
     stopVideo()
@@ -4768,6 +5035,7 @@ class WebRtcEngine(context: Context) {
   fun dispose() {
     upnpPortMapper.dispose()
     stopNetworkStatsMonitor()
+    stopDataChannelHeartbeat()
     resetConnection(restartAudioWatchdog = false)
     forceReleaseAudio()
     attachLocalRenderer(null)

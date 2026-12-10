@@ -9,6 +9,8 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.ConversationEntity
 import com.example.data.local.ConversationRepository
 import com.example.data.local.KaibaRoomDatabase
+import com.example.data.local.PendingMessageEntity
+import com.example.data.local.PendingMessageRepository
 import com.example.data.local.deterministicDirectConversationId
 import com.example.data.local.normalizeDirectPeerId
 import com.example.model.ConversationThread
@@ -154,6 +156,215 @@ class ConversationPersistenceTest {
       """.trimIndent()
     )
     sqliteDb.query("SELECT COUNT(*) FROM conversations WHERE peerId = 'abc'").use { cursor ->
+      cursor.moveToFirst()
+      assertEquals(1, cursor.getInt(0))
+    }
+    sqliteDb.close()
+  }
+
+  @Test
+  fun `migration 3 to 4 adds isPinned column defaulting to false`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val helper = FrameworkSQLiteOpenHelperFactory().create(
+      SupportSQLiteOpenHelper.Configuration.builder(context)
+        .name(null)
+        .callback(object : SupportSQLiteOpenHelper.Callback(3) {
+          override fun onCreate(db: SupportSQLiteDatabase) {
+            KaibaRoomDatabase.MIGRATION_2_3.migrate(db)
+          }
+
+          override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        })
+        .build()
+    )
+    val sqliteDb = helper.writableDatabase
+    sqliteDb.execSQL(
+      """
+      INSERT INTO conversations (id, type, title, peerId, alias, cellKey, presence, membersJson, lastMessagePreview, lastTimestampMillis, unreadCount, isMuted, pinnedMessageId, disappearingDurationMillis)
+      VALUES ('dm_v3', 'DIRECT', 'Legacy Peer', 'def', '', '', 'ONLINE', '[]', 'hello', 500, 2, 0, NULL, 0)
+      """.trimIndent()
+    )
+
+    KaibaRoomDatabase.MIGRATION_3_4.migrate(sqliteDb)
+
+    sqliteDb.query("SELECT isPinned FROM conversations WHERE id = 'dm_v3'").use { cursor ->
+      cursor.moveToFirst()
+      assertEquals(0, cursor.getInt(0))
+    }
+    sqliteDb.close()
+  }
+
+  @Test
+  fun `pinned conversations always sort first and markAllAsRead clears unread counts in Room`() = runBlocking {
+    val pinnedId = "dm_1111111111111111111111111111111111111111"
+    val newerId = "dm_2222222222222222222222222222222222222222"
+    val olderPinned = ConversationThread(
+      id = pinnedId,
+      type = ConversationType.DIRECT,
+      title = "Pinned Peer",
+      peerId = "1111111111111111111111111111111111111111",
+      lastTimestampMillis = 1_000L,
+      unreadCount = 4,
+      isPinned = false,
+    )
+    val newerUnpinned = ConversationThread(
+      id = newerId,
+      type = ConversationType.DIRECT,
+      title = "Newer Peer",
+      peerId = "2222222222222222222222222222222222222222",
+      lastTimestampMillis = 9_000L,
+      unreadCount = 7,
+      isPinned = false,
+    )
+    repo.upsertConversations(listOf(olderPinned, newerUnpinned))
+
+    // Before pinning, newerUnpinned is first
+    assertEquals(listOf(newerId, pinnedId), repo.getAllConversations().map { it.id })
+
+    // Pin olderPinned -> it moves to top despite older timestamp
+    repo.setPinned(pinnedId, true)
+    val afterPin = repo.getAllConversations()
+    assertEquals(listOf(pinnedId, newerId), afterPin.map { it.id })
+    assertEquals(true, afterPin.first().isPinned)
+
+    // Mark all as read -> persists unreadCount = 0 for all rows
+    repo.markAllAsRead()
+    val afterMarkRead = repo.getAllConversations()
+    assertEquals(listOf(0, 0), afterMarkRead.map { it.unreadCount })
+  }
+
+  @Test
+  fun `migration 4 to 5 adds nullable failureReason column and preserves pending rows`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val helper = FrameworkSQLiteOpenHelperFactory().create(
+      SupportSQLiteOpenHelper.Configuration.builder(context)
+        .name(null)
+        .callback(object : SupportSQLiteOpenHelper.Callback(4) {
+          override fun onCreate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+              """
+              CREATE TABLE IF NOT EXISTS pending_outgoing_messages (
+                messageId TEXT NOT NULL PRIMARY KEY,
+                conversationId TEXT NOT NULL,
+                senderId TEXT NOT NULL,
+                senderName TEXT NOT NULL,
+                subscriberId TEXT NOT NULL,
+                text TEXT NOT NULL,
+                timestampMillis INTEGER NOT NULL,
+                replyToId TEXT,
+                replyToSender TEXT,
+                replyToPreview TEXT,
+                isAttachment INTEGER NOT NULL,
+                fileId TEXT NOT NULL,
+                fileName TEXT NOT NULL,
+                mimeType TEXT NOT NULL,
+                sizeBytes INTEGER NOT NULL,
+                localPathOrUri TEXT NOT NULL,
+                isVoiceNote INTEGER NOT NULL,
+                durationSeconds INTEGER NOT NULL,
+                isViewOnce INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                retryCount INTEGER NOT NULL DEFAULT 0
+              )
+              """.trimIndent()
+            )
+            KaibaRoomDatabase.MIGRATION_2_3.migrate(db)
+            KaibaRoomDatabase.MIGRATION_3_4.migrate(db)
+          }
+
+          override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        })
+        .build()
+    )
+    val sqliteDb = helper.writableDatabase
+    sqliteDb.execSQL(
+      """
+      INSERT INTO pending_outgoing_messages (
+        messageId, conversationId, senderId, senderName, subscriberId, text, timestampMillis,
+        isAttachment, fileId, fileName, mimeType, sizeBytes, localPathOrUri, isVoiceNote,
+        durationSeconds, isViewOnce, status, retryCount
+      ) VALUES (
+        'msg-v4', 'dm_abc', 'peer-1', 'Ali', 'SUB-1', '[voice.m4a]', 12345,
+        1, 'file-1', 'voice.m4a', 'audio/mp4', 4096, '/tmp/voice.m4a', 1, 5, 0, 'PENDING', 0
+      )
+      """.trimIndent()
+    )
+
+    KaibaRoomDatabase.MIGRATION_4_5.migrate(sqliteDb)
+
+    sqliteDb.query("SELECT status, failureReason FROM pending_outgoing_messages WHERE messageId = 'msg-v4'").use { cursor ->
+      cursor.moveToFirst()
+      assertEquals("PENDING", cursor.getString(0))
+      assertEquals(true, cursor.isNull(1))
+    }
+    sqliteDb.close()
+
+    // Also verify v5 Room database persists and clears failureReason accurately
+    val pendingRepo = PendingMessageRepository(db.pendingMessageDao())
+    pendingRepo.enqueuePending(
+      PendingMessageEntity(
+        messageId = "msg-v5",
+        conversationId = "dm_abc",
+        senderId = "peer-1",
+        senderName = "Ali",
+        subscriberId = "SUB-1",
+        text = "[video.mp4]",
+        timestampMillis = 2000L,
+        isAttachment = true,
+        fileId = "f-5",
+        fileName = "video.mp4",
+        mimeType = "video/mp4",
+        sizeBytes = 5000L,
+        localPathOrUri = "/tmp/video.mp4",
+        status = PendingMessageEntity.STATUS_PENDING,
+      )
+    )
+    val errMsg = "تعذر إرسال الملف حالياً. سيتم إعادة المحاولة عند تحسن الاتصال."
+    pendingRepo.updateStatusAndFailure("msg-v5", PendingMessageEntity.STATUS_FAILED, 1, errMsg)
+    val failed = pendingRepo.getAllRecords().first { it.messageId == "msg-v5" }
+    assertEquals(PendingMessageEntity.STATUS_FAILED, failed.status)
+    assertEquals(errMsg, failed.failureReason)
+
+    pendingRepo.markMessagesSent(listOf("msg-v5"))
+    val sent = pendingRepo.getAllRecords().first { it.messageId == "msg-v5" }
+    assertEquals(PendingMessageEntity.STATUS_SENT, sent.status)
+    assertEquals(null, sent.failureReason)
+  }
+
+  @Test
+  fun `migration 5 to 6 creates isPinned index and preserves conversations`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val helper = FrameworkSQLiteOpenHelperFactory().create(
+      SupportSQLiteOpenHelper.Configuration.builder(context)
+        .name(null)
+        .callback(object : SupportSQLiteOpenHelper.Callback(5) {
+          override fun onCreate(db: SupportSQLiteDatabase) {
+            KaibaRoomDatabase.MIGRATION_2_3.migrate(db)
+            KaibaRoomDatabase.MIGRATION_3_4.migrate(db)
+          }
+
+          override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        })
+        .build()
+    )
+    val sqliteDb = helper.writableDatabase
+    sqliteDb.execSQL(
+      """
+      INSERT INTO conversations (id, type, title, peerId, alias, cellKey, presence, membersJson, lastMessagePreview, lastTimestampMillis, unreadCount, isMuted, isPinned, pinnedMessageId, disappearingDurationMillis)
+      VALUES ('dm_v5', 'DIRECT', 'Pinned Peer', 'aaa111', '', '', 'OFFLINE', '[]', 'hi', 999, 0, 0, 1, NULL, 0)
+      """.trimIndent()
+    )
+
+    KaibaRoomDatabase.MIGRATION_5_6.migrate(sqliteDb)
+
+    sqliteDb.query("PRAGMA index_list('conversations')").use { cursor ->
+      val indexNames = mutableListOf<String>()
+      while (cursor.moveToNext()) {
+        indexNames += cursor.getString(1)
+      }
+      assertEquals(true, indexNames.contains("index_conversations_isPinned"))
+    }
+    sqliteDb.query("SELECT isPinned FROM conversations WHERE id = 'dm_v5'").use { cursor ->
       cursor.moveToFirst()
       assertEquals(1, cursor.getInt(0))
     }

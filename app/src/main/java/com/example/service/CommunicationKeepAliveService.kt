@@ -4,8 +4,10 @@ import android.app.AlarmManager
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -33,7 +35,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Clean Android native bridge (`nativeBridge`) hook coordinating background keep-alive execution,
- * background reception state tracking, and diagnostic visibility for Kaiba Cell.
+ * background reception state tracking, active-task power lock exceptions, and diagnostic visibility.
  */
 object NativeBackgroundBridge {
   private val _isKeepAliveActive = MutableStateFlow(false)
@@ -42,12 +44,49 @@ object NativeBackgroundBridge {
   private val _lastSignalTimestampMillis = MutableStateFlow(0L)
   val lastSignalTimestampMillis: StateFlow<Long> = _lastSignalTimestampMillis.asStateFlow()
 
+  private val _isAppInForeground = MutableStateFlow(false)
+  val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+  private val _hasActiveCall = MutableStateFlow(false)
+  val hasActiveCall: StateFlow<Boolean> = _hasActiveCall.asStateFlow()
+
+  private val _hasActiveTransfer = MutableStateFlow(false)
+  val hasActiveTransfer: StateFlow<Boolean> = _hasActiveTransfer.asStateFlow()
+
+  fun hasActiveBackgroundWork(): Boolean = _hasActiveCall.value || _hasActiveTransfer.value
+
+  fun shouldThrottleBackground(): Boolean = !_isAppInForeground.value && !hasActiveBackgroundWork()
+
+  fun updateTaskState(
+    context: Context,
+    inForeground: Boolean,
+    hasActiveCall: Boolean,
+    hasActiveTransfer: Boolean,
+    displayName: String = "",
+  ) {
+    val prevActive = hasActiveBackgroundWork()
+    _isAppInForeground.value = inForeground
+    _hasActiveCall.value = hasActiveCall
+    _hasActiveTransfer.value = hasActiveTransfer
+    val nowActive = hasActiveCall || hasActiveTransfer
+
+    CommunicationKeepAliveService.syncPowerStateFromBridge(
+      context = context,
+      hasActiveWork = nowActive,
+      inForeground = inForeground,
+      justCompletedWork = prevActive && !nowActive,
+      displayName = displayName,
+    )
+  }
+
   fun startKeepAlive(context: Context, displayName: String) {
     CommunicationKeepAliveService.start(context, displayName)
   }
 
   fun stopKeepAlive(context: Context) {
     _isKeepAliveActive.value = false
+    _hasActiveCall.value = false
+    _hasActiveTransfer.value = false
     CommunicationKeepAliveService.stop(context)
   }
 
@@ -64,25 +103,51 @@ object NativeBackgroundBridge {
 }
 
 /**
- * Foreground keep-alive service + JobScheduler fallback that keeps Mesh WebSocket relays,
- * local LAN WebSocket server, UDP peer discovery, and message/call notifications active
- * continuously in the background while using a silent/minimized IMPORTANCE_MIN notification channel.
+ * Foreground keep-alive service + JobScheduler fallback that keeps Mesh WebSocket relays and
+ * local signaling available in the background without holding WakeLocks or WifiLocks while idle.
+ * Full high-performance locks are held ONLY while an active call or file transfer is in progress
+ * and are released immediately upon completion or screen-off when idle.
  */
 class CommunicationKeepAliveService : Service() {
 
   private var wifiLock: WifiManager.WifiLock? = null
   private var cpuWakeLock: PowerManager.WakeLock? = null
+  private val lockSync = Any()
   private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
     Log.w("KeepAliveService", "Background watchdog error: ${throwable.message}", throwable)
   }
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + serviceExceptionHandler)
   private var watchdogJob: Job? = null
+  private var screenReceiverRegistered = false
 
   @Volatile
   private var isExplicitlyStopped = false
 
+  private val screenStateReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      when (intent?.action) {
+        Intent.ACTION_SCREEN_OFF -> {
+          // Immediately drop locks when screen turns off unless a call or file transfer is active
+          if (!NativeBackgroundBridge.hasActiveBackgroundWork()) {
+            releaseWifiLockSafely()
+            releaseCpuWakeLockSafely()
+            runCatching {
+              KaibaCellEngine.getInstance(applicationContext).onScreenOffIdleCheck()
+            }
+          }
+        }
+        Intent.ACTION_SCREEN_ON -> {
+          if (NativeBackgroundBridge.hasActiveBackgroundWork()) {
+            syncPowerLocks(hasActiveWork = true)
+          }
+        }
+      }
+    }
+  }
+
   override fun onCreate() {
     super.onCreate()
+    activeInstance = this
     if (stopRequestedFromApp) {
       stopSelf()
       return
@@ -91,10 +156,34 @@ class CommunicationKeepAliveService : Service() {
       stopSelf()
       return
     }
-    acquireWifiLockSafely()
-    acquireBriefCpuPulseWakeLock()
+    registerScreenReceiverSafely()
+    // Only acquire WakeLock / WifiLock if a call or file transfer is actually running
+    syncPowerLocks(hasActiveWork = NativeBackgroundBridge.hasActiveBackgroundWork())
     NativeBackgroundBridge.markServiceRunning(true)
     startBackgroundWatchdog()
+  }
+
+  private fun registerScreenReceiverSafely() {
+    if (screenReceiverRegistered) return
+    runCatching {
+      val filter = IntentFilter().apply {
+        addAction(Intent.ACTION_SCREEN_OFF)
+        addAction(Intent.ACTION_SCREEN_ON)
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("DEPRECATION")
+        registerReceiver(screenStateReceiver, filter)
+      }
+      screenReceiverRegistered = true
+    }
+  }
+
+  private fun unregisterScreenReceiverSafely() {
+    if (!screenReceiverRegistered) return
+    runCatching { unregisterReceiver(screenStateReceiver) }
+    screenReceiverRegistered = false
   }
 
   private fun stopAndReleaseResources() {
@@ -116,6 +205,10 @@ class CommunicationKeepAliveService : Service() {
       stopAndReleaseResources()
       return START_NOT_STICKY
     }
+    if (intent?.action == ACTION_SYNC_LOCKS) {
+      syncPowerLocks(hasActiveWork = NativeBackgroundBridge.hasActiveBackgroundWork())
+      return START_STICKY
+    }
 
     isExplicitlyStopped = false
     val displayName = intent?.getStringExtra(EXTRA_DISPLAY_NAME).orEmpty()
@@ -124,6 +217,8 @@ class CommunicationKeepAliveService : Service() {
       stopSelf()
       return START_NOT_STICKY
     }
+
+    syncPowerLocks(hasActiveWork = NativeBackgroundBridge.hasActiveBackgroundWork())
 
     serviceScope.launch {
       val engine = runCatching { KaibaCellEngine.getInstance(applicationContext) }.getOrNull()
@@ -189,17 +284,46 @@ class CommunicationKeepAliveService : Service() {
     }.getOrDefault(true)
   }
 
+  private fun isDeviceInteractive(): Boolean {
+    return runCatching {
+      val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+      pm?.isInteractive != false
+    }.getOrDefault(true)
+  }
+
   private fun startBackgroundWatchdog() {
     if (watchdogJob?.isActive == true) return
     watchdogJob = serviceScope.launch {
       while (isActive) {
-        delay(60_000L)
+        // When idle in background with no active call or file transfer, back off heavily (5 min)
+        // so the CPU can enter deep sleep cleanly.
+        val intervalMs = if (NativeBackgroundBridge.shouldThrottleBackground()) {
+          IDLE_WATCHDOG_INTERVAL_MS
+        } else {
+          ACTIVE_WATCHDOG_INTERVAL_MS
+        }
+        delay(intervalMs)
+        val hasActiveWork = NativeBackgroundBridge.hasActiveBackgroundWork()
+        syncPowerLocks(hasActiveWork = hasActiveWork)
         if (!hasActiveNetwork()) continue
+        if (!hasActiveWork && NativeBackgroundBridge.shouldThrottleBackground() && !isDeviceInteractive()) {
+          // Do not spin up sockets/discovery while screen is off and idle; relays maintain own backoff
+          continue
+        }
         runCatching {
-          // مخصصة فقط لاستقبال الرسائل وإبقاء WebSocket / DataStore متصلاً دون تشغيل PeerConnection أو AudioManager.mode
           KaibaCellEngine.getInstance(applicationContext).ensureStartedInBackground()
         }
       }
+    }
+  }
+
+  internal fun syncPowerLocks(hasActiveWork: Boolean) {
+    if (hasActiveWork) {
+      acquireWifiLockSafely()
+      acquireBoundedCpuWakeLock(ACTIVE_TASK_WAKELOCK_TIMEOUT_MS)
+    } else {
+      releaseWifiLockSafely()
+      releaseCpuWakeLockSafely()
     }
   }
 
@@ -232,6 +356,10 @@ class CommunicationKeepAliveService : Service() {
   }
 
   override fun onDestroy() {
+    if (activeInstance === this) {
+      activeInstance = null
+    }
+    unregisterScreenReceiverSafely()
     watchdogJob?.cancel()
     watchdogJob = null
     serviceScope.cancel()
@@ -254,60 +382,99 @@ class CommunicationKeepAliveService : Service() {
 
   @Suppress("DEPRECATION")
   private fun acquireWifiLockSafely() {
-    runCatching {
-      val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        ?: return
-      if (wifiLock == null) {
-        wifiLock = wifiManager.createWifiLock(
-          WifiManager.WIFI_MODE_FULL_HIGH_PERF,
-          "KaibaCell:KeepAliveWifiLock",
-        ).apply {
-          setReferenceCounted(false)
+    synchronized(lockSync) {
+      runCatching {
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+          ?: return
+        if (wifiLock == null) {
+          val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+          } else {
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+          }
+          wifiLock = wifiManager.createWifiLock(
+            mode,
+            "KaibaCell:KeepAliveWifiLock",
+          ).apply {
+            setReferenceCounted(false)
+          }
         }
-      }
-      if (wifiLock?.isHeld == false) {
-        wifiLock?.acquire()
+        if (wifiLock?.isHeld == false) {
+          wifiLock?.acquire()
+        }
       }
     }
   }
 
   private fun releaseWifiLockSafely() {
-    runCatching {
-      if (wifiLock?.isHeld == true) {
-        wifiLock?.release()
-      }
-    }
-    wifiLock = null
-  }
-
-  private fun acquireBriefCpuPulseWakeLock(durationMs: Long = 8_000L) {
-    runCatching {
-      val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-      if (cpuWakeLock == null) {
-        cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KaibaCell:KeepAliveCpuLock").apply {
-          setReferenceCounted(false)
+    synchronized(lockSync) {
+      runCatching {
+        if (wifiLock?.isHeld == true) {
+          wifiLock?.release()
         }
       }
-      cpuWakeLock?.acquire(durationMs)
+      wifiLock = null
+    }
+  }
+
+  private fun acquireBoundedCpuWakeLock(durationMs: Long = ACTIVE_TASK_WAKELOCK_TIMEOUT_MS) {
+    synchronized(lockSync) {
+      runCatching {
+        val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (cpuWakeLock == null) {
+          cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KaibaCell:KeepAliveCpuLock").apply {
+            setReferenceCounted(false)
+          }
+        }
+        cpuWakeLock?.acquire(durationMs)
+      }
     }
   }
 
   private fun releaseCpuWakeLockSafely() {
-    runCatching {
-      if (cpuWakeLock?.isHeld == true) {
-        cpuWakeLock?.release()
+    synchronized(lockSync) {
+      runCatching {
+        if (cpuWakeLock?.isHeld == true) {
+          cpuWakeLock?.release()
+        }
       }
+      cpuWakeLock = null
     }
-    cpuWakeLock = null
   }
 
   companion object {
     const val ACTION_START = "com.example.action.START_KEEP_ALIVE"
     const val ACTION_STOP = "com.example.action.STOP_KEEP_ALIVE"
+    const val ACTION_SYNC_LOCKS = "com.example.action.SYNC_KEEP_ALIVE_LOCKS"
     const val EXTRA_DISPLAY_NAME = "extra_display_name"
+    private const val ACTIVE_WATCHDOG_INTERVAL_MS = 60_000L
+    private const val IDLE_WATCHDOG_INTERVAL_MS = 300_000L
+    private const val ACTIVE_TASK_WAKELOCK_TIMEOUT_MS = 120_000L
 
     @Volatile
     private var stopRequestedFromApp = false
+
+    @Volatile
+    private var activeInstance: CommunicationKeepAliveService? = null
+
+    fun syncPowerStateFromBridge(
+      context: Context,
+      hasActiveWork: Boolean,
+      inForeground: Boolean,
+      justCompletedWork: Boolean,
+      displayName: String,
+    ) {
+      val service = activeInstance
+      if (service != null) {
+        service.syncPowerLocks(hasActiveWork)
+      } else if (hasActiveWork && !inForeground && !stopRequestedFromApp) {
+        // Active call or file transfer continuing in background needs foreground service protection
+        start(context, displayName)
+      }
+      if (justCompletedWork && service != null) {
+        service.syncPowerLocks(false)
+      }
+    }
 
     fun start(context: Context, displayName: String) {
       stopRequestedFromApp = false
@@ -330,6 +497,7 @@ class CommunicationKeepAliveService : Service() {
 
     fun stop(context: Context) {
       stopRequestedFromApp = true
+      activeInstance?.syncPowerLocks(false)
       BackgroundKeepAliveJobService.cancel(context)
       val intent = Intent(context, CommunicationKeepAliveService::class.java)
       runCatching {

@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
   entities = [PendingMessageEntity::class, ConversationEntity::class],
-  version = 3,
+  version = 6,
   exportSchema = false,
 )
 abstract class KaibaRoomDatabase : RoomDatabase() {
@@ -55,6 +55,24 @@ abstract class KaibaRoomDatabase : RoomDatabase() {
       }
     }
 
+    internal val MIGRATION_3_4 = object : Migration(3, 4) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `conversations` ADD COLUMN `isPinned` INTEGER NOT NULL DEFAULT 0")
+      }
+    }
+
+    internal val MIGRATION_4_5 = object : Migration(4, 5) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `pending_outgoing_messages` ADD COLUMN `failureReason` TEXT")
+      }
+    }
+
+    internal val MIGRATION_5_6 = object : Migration(5, 6) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversations_isPinned` ON `conversations` (`isPinned`)")
+      }
+    }
+
     fun getInstance(context: Context): KaibaRoomDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE ?: Room.databaseBuilder(
@@ -62,7 +80,7 @@ abstract class KaibaRoomDatabase : RoomDatabase() {
           KaibaRoomDatabase::class.java,
           "kaiba_store_forward.db",
         )
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
           .build()
           .also { INSTANCE = it }
       }

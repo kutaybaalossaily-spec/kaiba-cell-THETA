@@ -82,6 +82,8 @@ fun CommunicationRoomScreen(
   onSearchQueryChange: (String) -> Unit,
   onAddPeerOrStartChat: (String, (String?) -> Unit) -> Unit,
   onSelectConversation: (String) -> Unit,
+  onTogglePinConversation: (String) -> Unit = {},
+  onMarkAllAsRead: () -> Unit = {},
   onClearActiveConversation: () -> Unit,
   onAcceptPendingRequest: (String) -> Unit,
   onDeclinePendingRequest: (String) -> Unit,
@@ -150,6 +152,8 @@ fun CommunicationRoomScreen(
   onEnterPipMode: () -> Boolean = { false },
   onDownloadAttachment: (AttachmentInfo) -> Unit = {},
   onMarkViewOnceOpened: (String, String) -> Unit = { _, _ -> },
+  onRetryMessage: (ChatMessage) -> Unit = {},
+  onPurgeExpiredMessages: () -> Unit = {},
 ) {
   val conversationsList = remember(dbConversations, uiState.conversations, uiState.isPreferencesHydrated) {
     val liveById = uiState.conversations.associateBy { it.id }
@@ -243,6 +247,8 @@ fun CommunicationRoomScreen(
               onSearchQueryChange = onSearchQueryChange,
               onAddPeerOrStartChat = onAddPeerOrStartChat,
               onSelectConversation = onSelectConversation,
+              onTogglePinConversation = onTogglePinConversation,
+              onMarkAllAsRead = onMarkAllAsRead,
               onAcceptPendingRequest = onAcceptPendingRequest,
               onDeclinePendingRequest = onDeclinePendingRequest,
               onBlockPendingRequest = onBlockPendingRequest,
@@ -277,6 +283,8 @@ fun CommunicationRoomScreen(
               onTogglePlayAttachment = onTogglePlayAttachment,
               onDownloadAttachment = onDownloadAttachment,
               onMarkViewOnceOpened = onMarkViewOnceOpened,
+              onRetryMessage = onRetryMessage,
+              onPurgeExpiredMessages = onPurgeExpiredMessages,
               modifier = Modifier.weight(1f),
             )
             if (uiState.showDetailsDrawer && activeConv != null) {
@@ -332,6 +340,8 @@ fun CommunicationRoomScreen(
                 onSearchQueryChange = onSearchQueryChange,
                 onAddPeerOrStartChat = onAddPeerOrStartChat,
                 onSelectConversation = onSelectConversation,
+                onTogglePinConversation = onTogglePinConversation,
+                onMarkAllAsRead = onMarkAllAsRead,
                 onAcceptPendingRequest = onAcceptPendingRequest,
                 onDeclinePendingRequest = onDeclinePendingRequest,
                 onBlockPendingRequest = onBlockPendingRequest,
@@ -376,6 +386,8 @@ fun CommunicationRoomScreen(
                 onTogglePlayAttachment = onTogglePlayAttachment,
                 onDownloadAttachment = onDownloadAttachment,
                 onMarkViewOnceOpened = onMarkViewOnceOpened,
+                onRetryMessage = onRetryMessage,
+                onPurgeExpiredMessages = onPurgeExpiredMessages,
                 modifier = Modifier.fillMaxSize(),
               )
             }

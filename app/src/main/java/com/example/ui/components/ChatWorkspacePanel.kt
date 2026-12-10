@@ -44,6 +44,7 @@ import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -52,7 +53,6 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Groups
-import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.InsertDriveFile
@@ -64,6 +64,8 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Videocam
@@ -79,6 +81,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -120,12 +123,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.statusBarsPadding
 import coil.compose.AsyncImage
-import com.example.crypto.DecentralizedIdentityCrypto
 import com.example.media.openFileExternally
 import com.example.model.AppLanguage
 import com.example.model.AttachmentInfo
 import com.example.model.ChatMessage
-import com.example.model.ConnectionStatus
 import com.example.model.ConversationThread
 import com.example.model.ConversationType
 import com.example.model.MessageDeliveryState
@@ -138,6 +139,8 @@ import com.example.ui.theme.formatAttachmentSize
 import com.example.ui.theme.formatLocalizedTime
 import com.example.ui.theme.presenceLabel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -173,6 +176,8 @@ fun ChatWorkspacePanel(
   onTogglePlayAttachment: (AttachmentInfo) -> Unit,
   onDownloadAttachment: (AttachmentInfo) -> Unit = {},
   onMarkViewOnceOpened: (String, String) -> Unit = { _, _ -> },
+  onRetryMessage: (ChatMessage) -> Unit = {},
+  onPurgeExpiredMessages: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val colors = MirsalTheme.colors
@@ -232,6 +237,18 @@ fun ChatWorkspacePanel(
   var editMessageDraft by remember(activeConversation.id) { mutableStateOf("") }
   var showDisappearingSheet by remember(activeConversation.id) { mutableStateOf(false) }
   var viewingViewOnceTarget by remember(activeConversation.id) { mutableStateOf<Pair<ChatMessage, AttachmentInfo>?>(null) }
+  var playingVideoAttachment by remember(activeConversation.id) { mutableStateOf<AttachmentInfo?>(null) }
+
+  val hasExpiringMessages = remember(activeConversation.disappearingDurationMillis, messages) {
+    activeConversation.disappearingDurationMillis > 0L || messages.any { it.expiryTimeMillis != null }
+  }
+  LaunchedEffect(activeConversation.id, hasExpiringMessages) {
+    if (!hasExpiringMessages) return@LaunchedEffect
+    while (isActive) {
+      onPurgeExpiredMessages()
+      delay(60_000L)
+    }
+  }
 
   LaunchedEffect(activeConversation.id, messages.size, lastMessageId) {
     if (messages.isNotEmpty()) {
@@ -513,6 +530,51 @@ fun ChatWorkspacePanel(
       }
     }
 
+    // Disappearing Messages Active Banner
+    val disappearingDurationLabel = remember(activeConversation.disappearingDurationMillis, strings) {
+      when (activeConversation.disappearingDurationMillis) {
+        60_000L -> strings.extra.disappearing1MinLabel
+        3_600_000L -> strings.extra.disappearing1HourLabel
+        86_400_000L -> strings.extra.disappearing24HoursLabel
+        7L * 86_400_000L -> strings.extra.disappearing7DaysLabel
+        else -> null
+      }
+    }
+    AnimatedVisibility(visible = activeConversation.disappearingDurationMillis > 0L && disappearingDurationLabel != null) {
+      Surface(
+        color = colors.accentTealSurface,
+        border = BorderStroke(1.dp, colors.accentTeal.copy(alpha = 0.45f)),
+        modifier = Modifier
+          .fillMaxWidth()
+          .clickable { showDisappearingSheet = true }
+          .testTag("disappearing_timer_banner"),
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Schedule,
+            contentDescription = strings.extra.disappearingTimerDesc,
+            tint = colors.accentTeal,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = strings.extra.disappearingActiveSummary(disappearingDurationLabel.orEmpty()),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.accentTeal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+          )
+        }
+      }
+    }
+
     // Isolated Message Stream (avoids recomposing on composer keystrokes)
     ChatMessageStream(
       messages = messages,
@@ -520,6 +582,7 @@ fun ChatWorkspacePanel(
       unreadAnchorMessageId = uiState.unreadAnchorMessageId,
       pinnedMessageId = activeConversation.pinnedMessageId,
       playingAttachmentId = uiState.playingAttachmentId,
+      fileTransferProgressByFileId = uiState.fileTransferProgressByFileId,
       isGroup = activeConversation.type == ConversationType.SWARM_GROUP,
       appLanguage = uiState.appLanguage,
       onReplyToMessage = onReplyToMessage,
@@ -527,11 +590,13 @@ fun ChatWorkspacePanel(
       onToggleReaction = onToggleReaction,
       onTogglePlayAttachment = onTogglePlayAttachment,
       onDownloadAttachment = onDownloadAttachment,
+      onPlayVideoAttachment = { att -> playingVideoAttachment = att },
       onOpenViewOnce = { msg, att ->
         if (!msg.isLocal && att.isViewOnce && !att.isOpened && att.localPathOrUri.isNotBlank()) {
           viewingViewOnceTarget = msg to att
         }
       },
+      onRetryMessage = onRetryMessage,
       modifier = Modifier.weight(1f).fillMaxWidth(),
     )
 
@@ -1037,6 +1102,13 @@ fun ChatWorkspacePanel(
       }
     }
   }
+
+  playingVideoAttachment?.let { videoAtt ->
+    InAppVideoPlayerDialog(
+      attachment = videoAtt,
+      onDismiss = { playingVideoAttachment = null },
+    )
+  }
 }
 
 @Composable
@@ -1154,6 +1226,7 @@ private fun ChatMessageStream(
   unreadAnchorMessageId: String?,
   pinnedMessageId: String?,
   playingAttachmentId: String?,
+  fileTransferProgressByFileId: Map<String, Float> = emptyMap(),
   isGroup: Boolean,
   appLanguage: AppLanguage,
   onReplyToMessage: (ChatMessage) -> Unit,
@@ -1161,7 +1234,9 @@ private fun ChatMessageStream(
   onToggleReaction: (String, String) -> Unit,
   onTogglePlayAttachment: (AttachmentInfo) -> Unit,
   onDownloadAttachment: (AttachmentInfo) -> Unit,
+  onPlayVideoAttachment: (AttachmentInfo) -> Unit = {},
   onOpenViewOnce: (ChatMessage, AttachmentInfo) -> Unit,
+  onRetryMessage: (ChatMessage) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val colors = MirsalTheme.colors
@@ -1240,21 +1315,28 @@ private fun ChatMessageStream(
         val onDownloadMemo = remember(msg.id, msg.attachment?.id) {
           { msg.attachment?.let(onDownloadAttachment); Unit }
         }
+        val onPlayVideoMemo = remember(msg.id, msg.attachment?.id) {
+          { msg.attachment?.let(onPlayVideoAttachment); Unit }
+        }
         val onViewOnceMemo = remember(msg.id) {
           { att: AttachmentInfo -> onOpenViewOnce(msg, att) }
         }
+        val onRetryMemo = remember(msg.id) { { onRetryMessage(msg) } }
         ChatMessageBubble(
           message = msg,
           language = appLanguage,
           isGroup = isGroup,
           isPinned = pinnedMessageId == msg.id,
           isPlayingAudio = playingAttachmentId != null && playingAttachmentId == msg.attachment?.id,
+          uploadProgress = msg.attachment?.let { fileTransferProgressByFileId[it.id] },
           onReply = onReplyMemo,
           onLongClick = onLongClickMemo,
           onToggleReaction = onReactionMemo,
           onTogglePlayAttachment = onPlayMemo,
           onDownloadAttachment = onDownloadMemo,
+          onPlayVideoAttachment = onPlayVideoMemo,
           onOpenViewOnce = onViewOnceMemo,
+          onRetry = onRetryMemo,
         )
       }
     }
@@ -1469,12 +1551,15 @@ private fun ChatMessageBubble(
   isGroup: Boolean,
   isPinned: Boolean = false,
   isPlayingAudio: Boolean,
+  uploadProgress: Float? = null,
   onReply: () -> Unit,
   onLongClick: () -> Unit = {},
   onToggleReaction: (String) -> Unit,
   onTogglePlayAttachment: () -> Unit,
   onDownloadAttachment: () -> Unit,
+  onPlayVideoAttachment: () -> Unit = {},
   onOpenViewOnce: (AttachmentInfo) -> Unit = {},
+  onRetry: () -> Unit = {},
 ) {
   val colors = MirsalTheme.colors
   val strings = LocalStrings.current
@@ -1574,9 +1659,12 @@ private fun ChatMessageBubble(
           AttachmentBubbleContent(
             attachment = att,
             isLocalMessage = message.isLocal,
+            deliveryState = message.deliveryState,
+            uploadProgress = uploadProgress,
             isPlayingAudio = isPlayingAudio,
             onTogglePlay = onTogglePlayAttachment,
             onDownload = onDownloadAttachment,
+            onPlayVideo = onPlayVideoAttachment,
             onOpenViewOnce = { onOpenViewOnce(att) },
           )
         }
@@ -1645,6 +1733,65 @@ private fun ChatMessageBubble(
           }
         }
 
+        if (message.isLocal && message.deliveryState == MessageDeliveryState.FAILED) {
+          val errorText = message.failureReason?.takeIf { it.isNotBlank() } ?: strings.extra.fileSendFailedRetryHint
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = colors.statusErrorBg,
+            border = BorderStroke(1.dp, colors.statusError.copy(alpha = 0.45f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("msg_error_box_${message.id}"),
+          ) {
+            Column(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Error,
+                  contentDescription = null,
+                  tint = colors.statusError,
+                  modifier = Modifier.size(16.dp),
+                )
+                Text(
+                  text = errorText,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = colors.statusError,
+                  fontWeight = FontWeight.Medium,
+                  modifier = Modifier.weight(1f),
+                )
+              }
+              OutlinedButton(
+                onClick = onRetry,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, colors.statusError.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.statusError),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .testTag("retry_send_button_${message.id}"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Refresh,
+                  contentDescription = null,
+                  modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = strings.extra.retrySendBtn,
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.Bold,
+                )
+              }
+            }
+          }
+        }
+
         // Timestamp + 3-stage Delivery/Read Ticks (✓ Sent, ✓✓ Delivered, ✓✓✓ Read)
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -1665,10 +1812,12 @@ private fun ChatMessageBubble(
             }
             if (message.expiryTimeMillis != null) {
               Icon(
-                imageVector = Icons.Rounded.Timer,
+                imageVector = Icons.Rounded.Schedule,
                 contentDescription = strings.extra.disappearingTimerDesc,
                 tint = colors.accentTeal,
-                modifier = Modifier.size(13.dp),
+                modifier = Modifier
+                  .size(13.dp)
+                  .testTag("msg_disappearing_clock_${message.id}"),
               )
             }
             Text(
@@ -1742,9 +1891,12 @@ private fun ChatMessageBubble(
 private fun AttachmentBubbleContent(
   attachment: AttachmentInfo,
   isLocalMessage: Boolean,
+  deliveryState: MessageDeliveryState = MessageDeliveryState.SENT,
+  uploadProgress: Float? = null,
   isPlayingAudio: Boolean,
   onTogglePlay: () -> Unit,
   onDownload: () -> Unit,
+  onPlayVideo: () -> Unit = {},
   onOpenViewOnce: () -> Unit = {},
 ) {
   val context = LocalContext.current
@@ -1763,7 +1915,14 @@ private fun AttachmentBubbleContent(
       }
     }
   }
-  val needsManualDownload = !attachment.isVoiceNote && (!attachment.isDownloaded || !hasLocalFile)
+  val needsManualDownload = !isLocalMessage && !attachment.isVoiceNote && (!attachment.isDownloaded || !hasLocalFile)
+  val isActivelySending = isLocalMessage &&
+    (deliveryState == MessageDeliveryState.SENDING || (uploadProgress != null && uploadProgress < 1f))
+  val isTransferCompleted = isLocalMessage &&
+    !isActivelySending &&
+    (deliveryState == MessageDeliveryState.SENT ||
+      deliveryState == MessageDeliveryState.DELIVERED ||
+      deliveryState == MessageDeliveryState.READ)
 
   when {
     attachment.isViewOnce && attachment.isOpened -> {
@@ -2134,17 +2293,73 @@ private fun AttachmentBubbleContent(
           }
           .testTag("open_image_attachment_${attachment.id}"),
       ) {
-        AsyncImage(
-          model = imageModel,
-          contentDescription = imageMeta,
-          contentScale = ContentScale.Crop,
+        Box(
           modifier = Modifier
             .fillMaxWidth()
             .height(152.dp)
             .clip(RoundedCornerShape(12.dp)),
-        )
+        ) {
+          AsyncImage(
+            model = imageModel,
+            contentDescription = imageMeta,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+          )
+          if (isActivelySending) {
+            Surface(
+              shape = CircleShape,
+              color = Color.Black.copy(alpha = 0.58f),
+              modifier = Modifier
+                .align(Alignment.Center)
+                .size(46.dp)
+                .testTag("attachment_progress_${attachment.id}"),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                if (uploadProgress != null && uploadProgress > 0f) {
+                  CircularProgressIndicator(
+                    progress = { uploadProgress.coerceIn(0f, 1f) },
+                    modifier = Modifier.size(38.dp),
+                    strokeWidth = 3.dp,
+                    color = colors.accentTeal,
+                    trackColor = Color.White.copy(alpha = 0.28f),
+                  )
+                } else {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(34.dp),
+                    strokeWidth = 3.dp,
+                    color = colors.accentTeal,
+                  )
+                }
+              }
+            }
+          } else if (isTransferCompleted) {
+            Surface(
+              shape = CircleShape,
+              color = colors.accentTeal,
+              modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(8.dp)
+                .size(22.dp)
+                .testTag("attachment_sent_check_${attachment.id}"),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Rounded.Check,
+                  contentDescription = null,
+                  tint = colors.onAccent,
+                  modifier = Modifier.size(14.dp),
+                )
+              }
+            }
+          }
+        }
         Text(
-          text = imageMeta,
+          text = if (isActivelySending && uploadProgress != null) {
+            val pct = (uploadProgress * 100f).toInt().coerceIn(0, 100)
+            "$imageMeta • ${strings.extra.sendingPercentLabel(pct)}"
+          } else {
+            imageMeta
+          },
           style = MaterialTheme.typography.labelSmall,
           color = colors.textSecondary,
           maxLines = 1,
@@ -2163,6 +2378,16 @@ private fun AttachmentBubbleContent(
       val readableSize = remember(attachment.sizeBytes, strings.isArabic) {
         formatAttachmentSize(attachment.sizeBytes, strings.isArabic)
       }
+      val subtitleText = remember(readableSize, isActivelySending, uploadProgress, isVideo, strings) {
+        when {
+          isActivelySending && uploadProgress != null -> {
+            val pct = (uploadProgress * 100f).toInt().coerceIn(0, 100)
+            "$readableSize • ${strings.extra.sendingPercentLabel(pct)}"
+          }
+          isVideo -> "$readableSize • ${strings.extra.tapToPlayVideo}"
+          else -> readableSize
+        }
+      }
       Surface(
         shape = RoundedCornerShape(12.dp),
         color = colors.quoteSurface,
@@ -2171,11 +2396,15 @@ private fun AttachmentBubbleContent(
           .fillMaxWidth()
           .clip(RoundedCornerShape(12.dp))
           .clickable(enabled = hasLocalFile) {
-            openFileExternally(
-              context = context,
-              localPathOrUri = localPath,
-              mimeType = attachment.mimeType.ifBlank { "*/*" },
-            )
+            if (isVideo) {
+              onPlayVideo()
+            } else {
+              openFileExternally(
+                context = context,
+                localPathOrUri = localPath,
+                mimeType = attachment.mimeType.ifBlank { "*/*" },
+              )
+            }
           }
           .testTag("open_file_attachment_${attachment.id}"),
       ) {
@@ -2184,18 +2413,63 @@ private fun AttachmentBubbleContent(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          Surface(
-            shape = CircleShape,
-            color = colors.accentSkySurface,
-            modifier = Modifier.size(40.dp),
+          Box(
+            modifier = Modifier.size(46.dp),
+            contentAlignment = Alignment.Center,
           ) {
-            Box(contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.InsertDriveFile,
-                contentDescription = displayTitle,
-                tint = colors.accentSky,
-                modifier = Modifier.size(20.dp),
-              )
+            Surface(
+              shape = CircleShape,
+              color = colors.accentSkySurface,
+              modifier = Modifier.size(38.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.InsertDriveFile,
+                  contentDescription = displayTitle,
+                  tint = colors.accentSky,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+            }
+            if (isActivelySending) {
+              if (uploadProgress != null && uploadProgress > 0f) {
+                CircularProgressIndicator(
+                  progress = { uploadProgress.coerceIn(0f, 1f) },
+                  modifier = Modifier
+                    .size(46.dp)
+                    .testTag("attachment_progress_${attachment.id}"),
+                  strokeWidth = 2.5.dp,
+                  color = colors.accentTeal,
+                  trackColor = colors.accentTeal.copy(alpha = 0.22f),
+                )
+              } else {
+                CircularProgressIndicator(
+                  modifier = Modifier
+                    .size(46.dp)
+                    .testTag("attachment_progress_${attachment.id}"),
+                  strokeWidth = 2.5.dp,
+                  color = colors.accentTeal,
+                )
+              }
+            } else if (isTransferCompleted) {
+              Surface(
+                shape = CircleShape,
+                color = colors.accentTeal,
+                border = BorderStroke(1.5.dp, colors.quoteSurface),
+                modifier = Modifier
+                  .align(Alignment.BottomEnd)
+                  .size(18.dp)
+                  .testTag("attachment_sent_check_${attachment.id}"),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = colors.onAccent,
+                    modifier = Modifier.size(11.dp),
+                  )
+                }
+              }
             }
           }
           Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2208,12 +2482,28 @@ private fun AttachmentBubbleContent(
               overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = readableSize,
+              text = subtitleText,
               style = MaterialTheme.typography.labelSmall,
-              color = colors.textSecondary,
+              color = if (isActivelySending) colors.accentTeal else colors.textSecondary,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
+          }
+          if (isVideo && hasLocalFile) {
+            Surface(
+              shape = CircleShape,
+              color = colors.accentTealSurface,
+              modifier = Modifier.size(34.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Rounded.PlayArrow,
+                  contentDescription = strings.extra.tapToPlayVideo,
+                  tint = colors.accentTeal,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
           }
         }
       }

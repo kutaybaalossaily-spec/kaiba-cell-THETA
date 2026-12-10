@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.kaibacell.kxmpzq.theta"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1500
-    versionName = "1.5.0.0"
+    versionCode = 2000
+    versionName = "2.0.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -131,6 +131,8 @@ dependencies {
   implementation(libs.zxing.core)
   implementation(libs.jupnp.core)
   implementation(libs.jupnp.support)
+  implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.ui)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

@@ -353,29 +353,42 @@ object MediaDeviceEnumerator {
     selectedVideoInputId: String,
   ): MediaDevicesState {
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    val inputs = runCatching {
-      audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.map { dev ->
-        MediaDeviceItem(
-          id = dev.id.toString(),
-          name = dev.productName?.toString()?.ifBlank { null } ?: deviceTypeArabic(dev.type, isInput = true),
-          kindLabel = deviceTypeArabic(dev.type, isInput = true),
-        )
-      }.orEmpty()
-    }.getOrDefault(emptyList()).ifEmpty {
-      listOf(MediaDeviceItem("default_mic", "ميكروفون الجهاز الافتراضي", "مدمج"))
+
+    val rawInputs = runCatching {
+      audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        ?.filter { dev -> isUserSelectableAudioDevice(dev.type) }
+        ?.map { dev ->
+          val typeLabel = deviceTypeArabic(dev.type, isInput = true)
+          MediaDeviceItem(
+            id = dev.id.toString(),
+            name = resolveDeviceDisplayName(dev, typeLabel),
+            kindLabel = typeLabel,
+          )
+        }
+        .orEmpty()
+    }.getOrDefault(emptyList())
+
+    val inputs = deduplicateAudioDevices(rawInputs).ifEmpty {
+      listOf(MediaDeviceItem("default_mic", "ميكروفون الجهاز", "مدمج"))
     }
 
-    val outputs = runCatching {
-      audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.map { dev ->
-        MediaDeviceItem(
-          id = dev.id.toString(),
-          name = dev.productName?.toString()?.ifBlank { null } ?: deviceTypeArabic(dev.type, isInput = false),
-          kindLabel = deviceTypeArabic(dev.type, isInput = false),
-        )
-      }.orEmpty()
-    }.getOrDefault(emptyList()).ifEmpty {
+    val rawOutputs = runCatching {
+      audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        ?.filter { dev -> isUserSelectableAudioDevice(dev.type) }
+        ?.map { dev ->
+          val typeLabel = deviceTypeArabic(dev.type, isInput = false)
+          MediaDeviceItem(
+            id = dev.id.toString(),
+            name = resolveDeviceDisplayName(dev, typeLabel),
+            kindLabel = typeLabel,
+          )
+        }
+        .orEmpty()
+    }.getOrDefault(emptyList())
+
+    val outputs = deduplicateAudioDevices(rawOutputs).ifEmpty {
       listOf(
-        MediaDeviceItem("speaker", "مكبر الصوت الخارجي", "مكبر صوت"),
+        MediaDeviceItem("speaker", "مكبر الصوت", "مكبر صوت"),
         MediaDeviceItem("earpiece", "سماعة الأذن", "سماعة"),
       )
     }
@@ -391,25 +404,89 @@ object MediaDeviceEnumerator {
         MediaDeviceItem(id = devName, name = label, kindLabel = "فيديو")
       }
     }.getOrDefault(emptyList())
+      .distinctBy { it.id }
+      .distinctBy { it.name.trim().lowercase() }
+
+    val resolvedInputId = selectedAudioInputId
+      .takeIf { id -> id.isNotBlank() && inputs.any { it.id == id } }
+      ?: inputs.firstOrNull()?.id.orEmpty()
+    val resolvedOutputId = selectedAudioOutputId
+      .takeIf { id -> id.isNotBlank() && outputs.any { it.id == id } }
+      ?: outputs.firstOrNull()?.id.orEmpty()
+    val resolvedVideoId = selectedVideoInputId
+      .takeIf { id -> id.isNotBlank() && videos.any { it.id == id } }
+      ?: videos.firstOrNull()?.id.orEmpty()
 
     return MediaDevicesState(
       audioInputs = inputs,
       audioOutputs = outputs,
       videoInputs = videos,
-      selectedAudioInputId = selectedAudioInputId.ifBlank { inputs.firstOrNull()?.id.orEmpty() },
-      selectedAudioOutputId = selectedAudioOutputId.ifBlank { outputs.firstOrNull()?.id.orEmpty() },
-      selectedVideoInputId = selectedVideoInputId.ifBlank { videos.firstOrNull()?.id.orEmpty() },
+      selectedAudioInputId = resolvedInputId,
+      selectedAudioOutputId = resolvedOutputId,
+      selectedVideoInputId = resolvedVideoId,
     )
   }
 
+  internal fun deduplicateAudioDevices(items: List<MediaDeviceItem>): List<MediaDeviceItem> {
+    return items
+      .filter { it.name.isNotBlank() }
+      .distinctBy { it.id }
+      .distinctBy { normalizeDeviceNameKey(it.name) }
+  }
+
+  private fun normalizeDeviceNameKey(name: String): String =
+    name.trim().lowercase().replace(Regex("\\s+"), " ")
+
+  private fun isUserSelectableAudioDevice(type: Int): Boolean {
+    return when (type) {
+      AudioDeviceInfo.TYPE_TELEPHONY,
+      AudioDeviceInfo.TYPE_REMOTE_SUBMIX,
+      AudioDeviceInfo.TYPE_FM,
+      AudioDeviceInfo.TYPE_FM_TUNER,
+      AudioDeviceInfo.TYPE_TV_TUNER,
+      AudioDeviceInfo.TYPE_UNKNOWN -> false
+      else -> true
+    }
+  }
+
+  private fun resolveDeviceDisplayName(dev: AudioDeviceInfo, typeLabel: String): String {
+    val isBuiltIn = dev.type == AudioDeviceInfo.TYPE_BUILTIN_MIC ||
+      dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+      dev.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ||
+      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE)
+    if (isBuiltIn) {
+      return typeLabel
+    }
+    val rawProduct = dev.productName?.toString()?.trim().orEmpty()
+    if (rawProduct.isBlank() ||
+      rawProduct.equals(Build.MODEL, ignoreCase = true) ||
+      rawProduct.equals(Build.DEVICE, ignoreCase = true)
+    ) {
+      return typeLabel
+    }
+    return rawProduct
+  }
+
   private fun deviceTypeArabic(type: Int, isInput: Boolean): String = when (type) {
-    AudioDeviceInfo.TYPE_BUILTIN_MIC -> "ميكروفون الجهاز المدمج"
+    AudioDeviceInfo.TYPE_BUILTIN_MIC -> "ميكروفون الجهاز"
     AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "مكبر الصوت"
-    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "سماعة المكالمات"
+    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "سماعة الأذن"
     AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "سماعة بلوتوث"
     AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "سماعة سلكية"
     AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "جهاز USB صوتي"
-    else -> if (isInput) "مدخل صوت" else "مخرج صوت"
+    else -> {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE) {
+        "مكبر الصوت"
+      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+      ) {
+        "سماعة بلوتوث"
+      } else if (isInput) {
+        "مدخل صوت"
+      } else {
+        "مخرج صوت"
+      }
+    }
   }
 }
 
